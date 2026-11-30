@@ -91,7 +91,7 @@ Detailed test evidence should be maintained in a separate testing report. Tests 
 
 - Discovery relies on information available in the local ARP table and may not reveal every network device.
 - Results depend on the host operating system, network configuration, and current network activity.
-- MAC, IP, and hostname information can change or be unreliable.
+- MAC, IP, and hostname information can change or be unreliable. (- **NB:Network identifier reliability:** MAC addresses, IP addresses, and hostnames may change, be randomized, duplicated, or become unavailable. Although the system reduces dependence on these identifiers through stable cryptographic endpoint identities and challenge-response authentication, initial network discovery and device correlation may still be affected by changes in network metadata.)
 - This is a research prototype, not a complete enterprise wireless intrusion detection or prevention platform.
 - Production use requires further security hardening and deployment testing.
 
