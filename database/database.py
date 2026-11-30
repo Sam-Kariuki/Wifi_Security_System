@@ -2,6 +2,69 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime
 
+# ============================================================
+# ADMINISTRATOR AUTHENTICATION DATABASE
+# ============================================================
+
+def create_authentication_tables():
+    """
+    Create administrator authentication and audit tables.
+
+    Existing project tables and records are preserved.
+    Safe to execute repeatedly.
+    """
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+
+        # Administrator accounts
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS administrators (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1
+                    CHECK (is_active IN (0, 1))
+            )
+        """)
+
+        # Authentication audit trail
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS authentication_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                administrator_id INTEGER,
+                username TEXT NOT NULL,
+                action TEXT NOT NULL,
+                success INTEGER NOT NULL
+                    CHECK (success IN (0, 1)),
+                timestamp TEXT NOT NULL,
+                source_ip TEXT,
+                FOREIGN KEY (administrator_id)
+                    REFERENCES administrators(id)
+            )
+        """)
+
+        # Improve audit record searches
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_authentication_audit_timestamp
+            ON authentication_audit(timestamp)
+        """)
+
+        connection.commit()
+
+        print("Authentication database tables created successfully.")
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
 
 # ============================================================
 # DATABASE CONFIGURATION
@@ -18,9 +81,11 @@ DATABASE_FILE = BASE_DIR / "wifi_security.db"
 
 def get_connection():
     """
-    Create a connection to the SQLite database.
+    Create a SQLite connection with foreign-key enforcement enabled.
     """
-    return sqlite3.connect(DATABASE_FILE)
+    connection = sqlite3.connect(DATABASE_FILE)
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
 
 
 # ============================================================
@@ -260,28 +325,71 @@ def migrate_security_events():
 
 def update_device_status(mac_address, status):
     """
-    Update the current authorization/security status
-    of a discovered device.
+    Update the authorization/security status of a device.
+
+    Archived devices are protected from automatic status changes.
+    Their historical status and forensic records are preserved.
     """
 
     connection = get_connection()
     cursor = connection.cursor()
 
-    mac_address = mac_address.upper().strip()
+    try:
+        mac_address = mac_address.upper().strip()
 
-    cursor.execute("""
-        UPDATE devices
-        SET status = ?
-        WHERE mac_address = ?
-    """, (
-        status,
-        mac_address
-    ))
+        cursor.execute("""
+            UPDATE devices
+            SET status = ?
+            WHERE UPPER(TRIM(mac_address)) = ?
+              AND is_archived = 0
+        """, (
+            status,
+            mac_address
+        ))
 
-    connection.commit()
+        updated = cursor.rowcount > 0
 
-    connection.close()
+        connection.commit()
 
+        return updated
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+def get_device_archive_status(mac_address):
+    """
+    Retrieve a device's archive state without modifying records.
+    """
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+        mac_address = mac_address.upper().strip()
+
+        cursor.execute("""
+            SELECT id, status, is_archived
+            FROM devices
+            WHERE UPPER(TRIM(mac_address)) = ?
+        """, (mac_address,))
+
+        device = cursor.fetchone()
+
+        if device is None:
+            return None
+
+        return {
+            "id": device[0],
+            "status": device[1],
+            "is_archived": bool(device[2])
+        }
+
+    finally:
+        connection.close()
 
 # ============================================================
 # SAVE DEVICE
@@ -389,6 +497,477 @@ def save_device(ip_address, mac_address, hostname=None):
 
     return action
 
+# ============================================================
+# DEVICE MANAGEMENT HELPERS
+# ============================================================
+
+def _normalize_management_mac(mac_address):
+    """Normalize and validate a MAC address."""
+
+    import re
+
+    mac_address = mac_address.strip().upper().replace(":", "-")
+
+    if not re.fullmatch(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", mac_address):
+        raise ValueError("Invalid MAC address format.")
+
+    return mac_address
+
+
+def _record_device_management_action(
+    cursor,
+    device_id,
+    mac_address,
+    action,
+    administrator_id,
+    administrator_username,
+    details,
+    timestamp
+):
+    """Insert an administrator action into the audit trail."""
+
+    cursor.execute("""
+        INSERT INTO device_management_audit (
+            device_id,
+            mac_address,
+            action,
+            administrator_id,
+            administrator_username,
+            details,
+            timestamp
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (
+        device_id,
+        mac_address,
+        action,
+        administrator_id,
+        administrator_username,
+        details,
+        timestamp
+    ))
+
+
+
+def get_device_management_audit(
+    search_term="",
+    action="",
+    page=1,
+    per_page=50
+):
+    """
+    Retrieve device-management audit records for the
+    administrator's read-only audit viewer.
+
+    Supports MAC/administrator username searching,
+    action filtering and pagination.
+    Audit records are never modified or deleted.
+    """
+
+    search_term = (search_term or "").strip()
+    action = (action or "").strip()
+
+    try:
+        page = max(1, int(page))
+    except (TypeError, ValueError):
+        page = 1
+
+    per_page = max(1, min(int(per_page), 100))
+    offset = (page - 1) * per_page
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT DISTINCT action
+            FROM device_management_audit
+            ORDER BY action COLLATE NOCASE
+        """)
+        available_actions = [row[0] for row in cursor.fetchall()]
+
+        if action not in available_actions:
+            action = ""
+
+        conditions = []
+        parameters = []
+
+        if search_term:
+            conditions.append("""
+                (
+                    LOWER(mac_address) LIKE LOWER(?)
+                    OR LOWER(administrator_username) LIKE LOWER(?)
+                )
+            """)
+            pattern = f"%{search_term}%"
+            parameters.extend([pattern, pattern])
+
+        if action:
+            conditions.append("action = ?")
+            parameters.append(action)
+
+        where_clause = (
+            "WHERE " + " AND ".join(conditions)
+            if conditions else ""
+        )
+
+        cursor.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM device_management_audit
+            {where_clause}
+            """,
+            parameters
+        )
+        total_records = cursor.fetchone()[0]
+
+        cursor.execute(
+            f"""
+            SELECT
+                id,
+                device_id,
+                mac_address,
+                action,
+                administrator_id,
+                administrator_username,
+                details,
+                timestamp
+            FROM device_management_audit
+            {where_clause}
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+            """,
+            parameters + [per_page, offset]
+        )
+
+        records = cursor.fetchall()
+
+        return {
+            "records": records,
+            "total_records": total_records,
+            "available_actions": available_actions,
+            "selected_action": action,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": max(
+                1,
+                (total_records + per_page - 1) // per_page
+            )
+        }
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# ARCHIVE DEVICE
+# ============================================================
+
+def archive_device(mac_address, administrator_id, administrator_username):
+    """Archive a device while preserving its forensic history."""
+
+    from datetime import datetime, timezone
+
+    mac_address = _normalize_management_mac(mac_address)
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT id, is_archived
+            FROM devices
+            WHERE UPPER(TRIM(mac_address)) = ?
+        """, (mac_address,))
+
+        device = cursor.fetchone()
+
+        if not device or device[1]:
+            return False
+
+        cursor.execute("""
+            UPDATE devices
+            SET is_archived = 1,
+                archived_at = ?,
+                archived_by = ?
+            WHERE id = ?
+        """, (timestamp, administrator_id, device[0]))
+
+        _record_device_management_action(
+            cursor, device[0], mac_address,
+            "DEVICE_ARCHIVED", administrator_id,
+            administrator_username,
+            "Device archived by administrator.",
+            timestamp
+        )
+
+        connection.commit()
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# RESTORE DEVICE
+# ============================================================
+
+def restore_device(
+    mac_address,
+    administrator_id,
+    administrator_username,
+    review_notes=None
+):
+    """Restore an archived device and record the administrator's justification."""
+
+    from datetime import datetime, timezone
+
+    mac_address = _normalize_management_mac(mac_address)
+    review_notes = (review_notes or "").strip()
+
+    if len(review_notes) > 2000:
+        raise ValueError("Restoration justification cannot exceed 2000 characters.")
+
+    if not review_notes:
+        review_notes = "Device restored after administrator review."
+
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT id, is_archived
+            FROM devices
+            WHERE UPPER(TRIM(mac_address)) = ?
+        """, (mac_address,))
+
+        device = cursor.fetchone()
+
+        if not device or not device[1]:
+            return False
+
+        cursor.execute("""
+            UPDATE devices
+            SET is_archived = 0
+            WHERE id = ?
+        """, (device[0],))
+
+        _record_device_management_action(
+            cursor,
+            device[0],
+            mac_address,
+            "DEVICE_RESTORED",
+            administrator_id,
+            administrator_username,
+            "Restoration justification: " + review_notes,
+            timestamp
+        )
+
+        connection.commit()
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# AUTHORIZE DEVICE
+# ============================================================
+
+def authorize_device(
+    mac_address,
+    device_name,
+    administrator_id,
+    administrator_username,
+    owner_type="School"
+):
+    """Authorize a discovered device and record the administrator."""
+
+    from datetime import datetime, timezone
+
+    mac_address = _normalize_management_mac(mac_address)
+
+    device_name = device_name.strip()
+    if not device_name:
+        raise ValueError("Device name is required.")
+
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT id, is_archived
+            FROM devices
+            WHERE UPPER(TRIM(mac_address)) = ?
+        """, (mac_address,))
+
+        device = cursor.fetchone()
+
+        if not device:
+            return False
+
+        if device[1]:
+            raise ValueError(
+                "Archived devices must be reviewed and restored first."
+            )
+
+        device_id = device[0]
+
+        cursor.execute("""
+            SELECT id, status
+            FROM authorized_devices
+            WHERE UPPER(TRIM(mac_address)) = ?
+        """, (mac_address,))
+
+        existing = cursor.fetchone()
+
+        if existing and existing[1] == "Authorized":
+            return False
+
+        if existing:
+            cursor.execute("""
+                UPDATE authorized_devices
+                SET device_name = ?,
+                    owner_type = ?,
+                    status = 'Authorized',
+                    authorized_at = ?,
+                    authorized_by = ?,
+                    deactivated_at = NULL,
+                    deactivated_by = NULL
+                WHERE id = ?
+            """, (
+                device_name, owner_type, timestamp,
+                administrator_id, existing[0]
+            ))
+
+        else:
+            cursor.execute("""
+                INSERT INTO authorized_devices (
+                    mac_address,
+                    device_name,
+                    owner_type,
+                    status,
+                    authorized_at,
+                    authorized_by
+                )
+                VALUES (?, ?, ?, 'Authorized', ?, ?)
+            """, (
+                mac_address, device_name, owner_type,
+                timestamp, administrator_id
+            ))
+
+        cursor.execute("""
+            UPDATE devices
+            SET status = 'Authorized'
+            WHERE id = ?
+        """, (device_id,))
+
+        _record_device_management_action(
+            cursor, device_id, mac_address,
+            "DEVICE_AUTHORIZED", administrator_id,
+            administrator_username,
+            f"Device authorized: {device_name}",
+            timestamp
+        )
+
+        connection.commit()
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# DEACTIVATE DEVICE AUTHORIZATION
+# ============================================================
+
+def deactivate_device_authorization(
+    mac_address,
+    administrator_id,
+    administrator_username
+):
+    """Deactivate authorization without deleting its record."""
+
+    from datetime import datetime, timezone
+
+    mac_address = _normalize_management_mac(mac_address)
+    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT id
+            FROM authorized_devices
+            WHERE UPPER(TRIM(mac_address)) = ?
+            AND status = 'Authorized'
+        """, (mac_address,))
+
+        authorization = cursor.fetchone()
+
+        if not authorization:
+            return False
+
+        cursor.execute("""
+            SELECT id
+            FROM devices
+            WHERE UPPER(TRIM(mac_address)) = ?
+        """, (mac_address,))
+
+        device = cursor.fetchone()
+        device_id = device[0] if device else None
+
+        cursor.execute("""
+            UPDATE authorized_devices
+            SET status = 'Deactivated',
+                deactivated_at = ?,
+                deactivated_by = ?
+            WHERE id = ?
+        """, (timestamp, administrator_id, authorization[0]))
+
+        if device_id is not None:
+            cursor.execute("""
+                UPDATE devices
+                SET status = 'Potentially Unauthorized'
+                WHERE id = ?
+            """, (device_id,))
+
+        _record_device_management_action(
+            cursor, device_id, mac_address,
+            "AUTHORIZATION_DEACTIVATED", administrator_id,
+            administrator_username,
+            "Device authorization deactivated by administrator.",
+            timestamp
+        )
+
+        connection.commit()
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
 
 # ============================================================
 # MAIN DATABASE INITIALIZATION
@@ -469,3 +1048,372 @@ def reset_evaluation_data():
     connection.close()
 
     return True
+
+
+def migrate_device_management():
+    """
+    Safely add device-management fields and audit records.
+
+    Existing devices, authorizations, observations and
+    security events are preserved.
+    """
+
+    from datetime import timezone
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+        # ------------------------------------------------
+        # Inspect existing device columns
+        # ------------------------------------------------
+
+        cursor.execute("PRAGMA table_info(devices)")
+
+        device_columns = {
+            column[1] for column in cursor.fetchall()
+        }
+
+        device_additions = {
+            "is_archived": """
+                ALTER TABLE devices
+                ADD COLUMN is_archived INTEGER
+                NOT NULL DEFAULT 0
+                CHECK (is_archived IN (0, 1))
+            """,
+            "archived_at": """
+                ALTER TABLE devices
+                ADD COLUMN archived_at TEXT
+            """,
+            "archived_by": """
+                ALTER TABLE devices
+                ADD COLUMN archived_by INTEGER
+            """
+        }
+
+        for column, statement in device_additions.items():
+            if column not in device_columns:
+                cursor.execute(statement)
+                print(f"Added devices column: {column}")
+
+        # ------------------------------------------------
+        # Inspect existing authorization columns
+        # ------------------------------------------------
+
+        cursor.execute("PRAGMA table_info(authorized_devices)")
+
+        authorization_columns = {
+            column[1] for column in cursor.fetchall()
+        }
+
+        authorization_additions = {
+            "authorized_at": """
+                ALTER TABLE authorized_devices
+                ADD COLUMN authorized_at TEXT
+            """,
+            "authorized_by": """
+                ALTER TABLE authorized_devices
+                ADD COLUMN authorized_by INTEGER
+            """,
+            "deactivated_at": """
+                ALTER TABLE authorized_devices
+                ADD COLUMN deactivated_at TEXT
+            """,
+            "deactivated_by": """
+                ALTER TABLE authorized_devices
+                ADD COLUMN deactivated_by INTEGER
+            """
+        }
+
+        for column, statement in authorization_additions.items():
+            if column not in authorization_columns:
+                cursor.execute(statement)
+                print(
+                    f"Added authorized_devices column: {column}"
+                )
+
+        # ------------------------------------------------
+        # Device management audit table
+        # ------------------------------------------------
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_management_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER,
+                mac_address TEXT NOT NULL,
+                action TEXT NOT NULL,
+                administrator_id INTEGER,
+                administrator_username TEXT NOT NULL,
+                details TEXT,
+                timestamp TEXT NOT NULL
+            )
+        """)
+
+        # ------------------------------------------------
+        # Audit indexes
+        # ------------------------------------------------
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_device_management_audit_timestamp
+            ON device_management_audit(timestamp)
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_device_management_audit_mac
+            ON device_management_audit(mac_address)
+        """)
+
+        connection.commit()
+
+        print("Device-management migration completed successfully.")
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# PERSISTENT DEVICE IDENTITY DATABASE MIGRATION
+# ============================================================
+
+def migrate_device_identity():
+    """
+    Additive migration for persistent cryptographic device identity.
+
+    Existing device records, observations, authorizations and
+    security events are not modified or deleted.
+
+    Safe to execute repeatedly.
+    """
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    statements = [
+        """
+        CREATE TABLE IF NOT EXISTS device_identities (
+            identity_id TEXT PRIMARY KEY,
+            public_key BLOB NOT NULL UNIQUE
+                CHECK (length(public_key) = 32),
+            key_fingerprint TEXT NOT NULL UNIQUE,
+            device_name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING'
+                CHECK (
+                    status IN (
+                        'PENDING', 'ACTIVE',
+                        'SUSPENDED', 'REVOKED'
+                    )
+                ),
+            created_at TEXT NOT NULL,
+            last_verified_at TEXT,
+            revoked_at TEXT,
+            notes TEXT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS device_identifiers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            identity_id TEXT NOT NULL,
+            identifier_type TEXT NOT NULL
+                CHECK (
+                    identifier_type IN ('MAC', 'HOSTNAME')
+                ),
+            identifier_value TEXT NOT NULL,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            FOREIGN KEY (identity_id)
+                REFERENCES device_identities(identity_id)
+                ON DELETE RESTRICT,
+            UNIQUE (
+                identity_id,
+                identifier_type,
+                identifier_value
+            )
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS device_connection_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            identity_id TEXT NOT NULL,
+            ip_address TEXT,
+            mac_address TEXT,
+            hostname TEXT,
+            os_name TEXT,
+            os_version TEXT,
+            verified_at TEXT NOT NULL,
+            challenge_id TEXT NOT NULL UNIQUE,
+            metadata_json TEXT,
+            FOREIGN KEY (identity_id)
+                REFERENCES device_identities(identity_id)
+                ON DELETE RESTRICT,
+            FOREIGN KEY (challenge_id)
+                REFERENCES device_identity_challenges(challenge_id)
+                ON DELETE RESTRICT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS device_identity_challenges (
+            challenge_id TEXT PRIMARY KEY,
+            identity_id TEXT NOT NULL,
+            challenge_hash TEXT NOT NULL UNIQUE,
+            issued_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            consumed_at TEXT,
+            purpose TEXT NOT NULL DEFAULT 'AUTHENTICATION'
+                CHECK (purpose = 'AUTHENTICATION'),
+            FOREIGN KEY (identity_id)
+                REFERENCES device_identities(identity_id)
+                ON DELETE RESTRICT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS device_identity_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            identity_id TEXT,
+            action TEXT NOT NULL,
+            actor_type TEXT NOT NULL
+                CHECK (
+                    actor_type IN (
+                        'ADMINISTRATOR', 'DEVICE', 'SYSTEM'
+                    )
+                ),
+            actor_id TEXT,
+            details TEXT,
+            timestamp TEXT NOT NULL,
+            FOREIGN KEY (identity_id)
+                REFERENCES device_identities(identity_id)
+                ON DELETE RESTRICT
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_device_identifiers_identity
+        ON device_identifiers(identity_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_device_connection_identity
+        ON device_connection_history(identity_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_device_connection_time
+        ON device_connection_history(verified_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_device_challenges_expiry
+        ON device_identity_challenges(expires_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_device_identity_audit_time
+        ON device_identity_audit(timestamp)
+        """
+    ]
+
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+
+        for statement in statements:
+            cursor.execute(statement)
+
+        connection.commit()
+
+        print(
+            "Persistent device identity migration "
+            "completed successfully."
+        )
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# DEVICE ENROLLMENT INVITATION MIGRATION
+# ============================================================
+
+def migrate_device_enrollment_invitations():
+    """
+    Add one-time administrator-issued endpoint enrollment invitations.
+
+    Only token hashes are stored. Existing identities, device records,
+    security events and forensic audit history are preserved.
+
+    Safe to execute repeatedly.
+    """
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    statements = [
+        """
+        CREATE TABLE IF NOT EXISTS device_enrollment_invitations (
+            token_hash TEXT PRIMARY KEY
+                CHECK (length(token_hash) = 64),
+
+            created_by INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            consumed_at TEXT,
+
+            consumed_identity_id TEXT,
+
+            FOREIGN KEY (created_by)
+                REFERENCES administrators(id)
+                ON DELETE RESTRICT,
+
+            FOREIGN KEY (consumed_identity_id)
+                REFERENCES device_identities(identity_id)
+                ON DELETE RESTRICT,
+
+            CHECK (expires_at > created_at),
+
+            CHECK (
+                (consumed_at IS NULL AND consumed_identity_id IS NULL)
+                OR
+                (consumed_at IS NOT NULL
+                 AND consumed_identity_id IS NOT NULL)
+            )
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_enrollment_invitations_expiry
+        ON device_enrollment_invitations(expires_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_enrollment_invitations_creator
+        ON device_enrollment_invitations(created_by, created_at)
+        """
+    ]
+
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+
+        for statement in statements:
+            cursor.execute(statement)
+
+        connection.commit()
+
+        print(
+            "Device enrollment invitation migration "
+            "completed successfully."
+        )
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
