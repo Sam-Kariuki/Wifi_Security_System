@@ -614,6 +614,11 @@
                 event_id=event[0]
             ) }}"
         >
+     <input
+        type="hidden"
+         name="csrf_token"
+        value="{{ csrf_token() }}"
+    >
 
 
             <div class="management-grid">
@@ -951,6 +956,82 @@
 
 
             </div>
+
+            {% if device_archive_status and device_archive_status.is_archived %}
+
+                <div class="warning" style="margin-top: 20px;">
+
+                    <strong>Archived Device — Review Required</strong>
+
+                    <p>
+                        Review the historical observations and associated
+                        security event before deciding whether restoration
+                        is justified.
+                    </p>
+
+                    <p>
+                        Restoring this device will not automatically resolve
+                        this security event.
+                    </p>
+
+                </div>
+
+                <div class="section" style="margin-top: 20px;">
+
+                    <h3>Device Restoration Review</h3>
+
+                    <form
+                        method="POST"
+                        action="{{ url_for('restore_device_route') }}"
+                    >
+
+                        <input
+                            type="hidden"
+                            name="csrf_token"
+                            value="{{ csrf_token() }}"
+                        >
+
+                        <input
+                            type="hidden"
+                            name="mac_address"
+                            value="{{ device[2] }}"
+                        >
+
+                        <input
+                            type="hidden"
+                            name="event_id"
+                            value="{{ event[0] }}"
+                        >
+
+                        <div class="form-group">
+
+                            <label for="review_notes">
+                                Restoration Justification
+                            </label>
+
+                            <textarea
+                                id="review_notes"
+                                name="review_notes"
+                                required
+                                minlength="10"
+                                maxlength="2000"
+                                placeholder="Record the verification performed, findings, and reasons supporting restoration..."
+                            ></textarea>
+
+                        </div>
+
+                        <button
+                            type="submit"
+                            class="save-button"
+                        >
+                            RESTORE DEVICE AFTER REVIEW
+                        </button>
+
+                    </form>
+
+                </div>
+
+            {% endif %}
 
         {% else %}
 

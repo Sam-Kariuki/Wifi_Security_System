@@ -1,28 +1,39 @@
-.venv/
+# Python virtual environments
+.venv*/
+venv/
+
+# Python cache
 __pycache__/
-*.pyc
+*.py[cod]
 
 # Local database and evaluation data
 database/*.db
 database/*.sqlite
 database/*.sqlite3
-
-# Evaluation backups
 evaluation_backup/
 
-# Generated reports
+# Historical backups and generated reports
+backups/
 generated_reports/
 
 # Local logs
 *.log
 
-# Environment/secrets
+# Environment and secrets
 .env
 .env.*
+instance/flask_secret_key
 
-# VS Code/local editor files
+# VS Code and local editor files
 .vscode/
 
-# OS files
+# Operating system files
 .DS_Store
 Thumbs.db
+
+# Endpoint cryptographic identity files
+.wifi-security-agent/
+endpoint_agent/keys/
+*.private.pem
+*.key
+*.pub

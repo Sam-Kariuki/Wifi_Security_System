@@ -1,19 +1,332 @@
-from flask import Flask, render_template, redirect, url_for, request, send_file
+
+import hmac
+import secrets
+import base64
+import binascii
+import csv
+import hashlib
+import io
+import zipfile
+from datetime import datetime, timezone
+from functools import wraps
+from pathlib import Path
+
+from flask import (
+    Flask,
+    render_template,
+    redirect,
+    url_for,
+    request,
+    send_file,
+    session,
+    flash,
+    abort,
+    jsonify
+)
+
+from werkzeug.security import check_password_hash
 
 from database.database import (
     get_connection,
     reset_evaluation_data,
+    archive_device,
+    restore_device,
+    authorize_device,
+    deactivate_device_authorization,
+    get_device_archive_status,
+    get_device_management_audit,
 )
 
 from detection.device_detection import detect_devices
-
-from datetime import datetime
-
 from reports.forensic_report import generate_forensic_report
+from reports.forensic_report import generate_device_management_audit_pdf
+
+from security.device_identity import (
+    create_enrollment_invitation,
+    enroll_device_with_invitation,
+    set_identity_status,
+    issue_authentication_challenge,
+    verify_authentication,
+)
 
 
 app = Flask(__name__)
 
+# Load the persistent secret key from the protected file.
+SECRET_KEY_FILE = (
+    Path(__file__).resolve().parent
+    / "instance"
+    / "flask_secret_key"
+)
+
+if not SECRET_KEY_FILE.is_file():
+    raise RuntimeError("Flask secret key file is missing.")
+
+if SECRET_KEY_FILE.stat().st_mode & 0o077:
+    raise RuntimeError(
+        "Flask secret key permissions are too permissive."
+    )
+
+app.secret_key = SECRET_KEY_FILE.read_text().strip()
+
+if len(app.secret_key) < 64:
+    raise RuntimeError("Flask secret key is invalid.")
+
+# Session security settings.
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=False,
+    PERMANENT_SESSION_LIFETIME=1800,
+    MAX_CONTENT_LENGTH=16 * 1024
+)
+
+
+# ============================================================
+# AUTHENTICATION AND SECURITY FUNCTIONS
+# ============================================================
+
+def log_authentication_event(
+    username,
+    action,
+    success,
+    administrator_id=None
+):
+    """
+    Record authentication activity without storing passwords.
+    """
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            INSERT INTO authentication_audit (
+                administrator_id,
+                username,
+                action,
+                success,
+                timestamp,
+                source_ip
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
+            administrator_id,
+            username,
+            action,
+            int(success),
+            datetime.now(timezone.utc).isoformat(
+                timespec="seconds"
+            ),
+            request.remote_addr
+        ))
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+
+def generate_csrf_token():
+    """
+    Generate a session-bound CSRF token.
+    """
+
+    if "_csrf_token" not in session:
+        session["_csrf_token"] = secrets.token_hex(32)
+
+    return session["_csrf_token"]
+
+
+def validate_csrf_token():
+    """
+    Validate the submitted CSRF token.
+    """
+
+    submitted_token = request.form.get(
+        "csrf_token",
+        ""
+    )
+
+    stored_token = session.get("_csrf_token", "")
+
+    if (
+        not submitted_token
+        or not stored_token
+        or not hmac.compare_digest(
+            submitted_token,
+            stored_token
+        )
+    ):
+        abort(400, description="Invalid CSRF token.")
+
+
+def login_required(view_function):
+    """
+    Restrict access to authenticated administrators.
+    """
+
+    @wraps(view_function)
+    def wrapped_view(*args, **kwargs):
+
+        if not session.get("administrator_id"):
+            return redirect(
+                url_for(
+                    "login",
+                    next=request.path
+                )
+            )
+
+        return view_function(*args, **kwargs)
+
+    return wrapped_view
+
+
+def is_active_administrator(administrator_id):
+    """Confirm that the session administrator is still active."""
+
+    if (
+        not isinstance(administrator_id, int)
+        or isinstance(administrator_id, bool)
+        or administrator_id <= 0
+    ):
+        return False
+
+    connection = get_connection()
+
+    try:
+        row = connection.execute(
+            "SELECT 1 FROM administrators WHERE id = ? AND is_active = 1",
+            (administrator_id,)
+        ).fetchone()
+
+        return row is not None
+
+    finally:
+        connection.close()
+
+
+# ============================================================
+# LOGIN AND LOGOUT ROUTES
+# ============================================================
+
+@app.context_processor
+def inject_security_functions():
+    return {
+        "csrf_token": generate_csrf_token
+    }
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+
+    # Redirect administrators who are already logged in.
+    if session.get("administrator_id"):
+        return redirect(url_for("dashboard"))
+
+    if request.method == "POST":
+
+        validate_csrf_token()
+
+        username = request.form.get(
+            "username", ""
+        ).strip()
+
+        password = request.form.get(
+            "password", ""
+        )
+
+        connection = get_connection()
+
+        try:
+            cursor = connection.cursor()
+
+            cursor.execute("""
+                SELECT id, username, password_hash
+                FROM administrators
+                WHERE username = ? COLLATE NOCASE
+                AND is_active = 1
+            """, (username,))
+
+            administrator = cursor.fetchone()
+
+        finally:
+            connection.close()
+
+        # Verify the submitted credentials.
+        if (
+            administrator
+            and check_password_hash(
+                administrator[2],
+                password
+            )
+        ):
+
+            # Prevent session fixation.
+            session.clear()
+
+            session["administrator_id"] = administrator[0]
+            session["administrator_username"] = administrator[1]
+            session.permanent = True
+
+            # Generate a fresh CSRF token.
+            generate_csrf_token()
+
+            log_authentication_event(
+                administrator[1],
+                "LOGIN",
+                True,
+                administrator[0]
+            )
+
+            flash("Login successful.", "success")
+
+            return redirect(url_for("dashboard"))
+
+        # Record unsuccessful login without storing the password.
+        log_authentication_event(
+            username if username else "Unknown",
+            "LOGIN",
+            False
+        )
+
+        flash(
+            "Invalid username or password.",
+            "danger"
+        )
+
+    return render_template(
+        "login.html",
+        csrf_token=generate_csrf_token
+    )
+
+
+@app.route("/logout", methods=["POST"])
+@login_required
+def logout():
+
+    validate_csrf_token()
+
+    administrator_id = session.get(
+        "administrator_id"
+    )
+
+    username = session.get(
+        "administrator_username",
+        "Unknown"
+    )
+
+    log_authentication_event(
+        username,
+        "LOGOUT",
+        True,
+        administrator_id
+    )
+
+    session.clear()
+
+    return redirect(url_for("login"))
 
 # ============================================================
 # DATABASE FUNCTIONS
@@ -375,6 +688,7 @@ def get_dashboard_statistics():
 # ============================================================
 
 @app.route("/")
+@login_required
 def dashboard():
 
     devices = get_devices()
@@ -382,6 +696,16 @@ def dashboard():
     current_devices = get_current_devices()
 
     events = get_security_events()
+
+    # --------------------------------------------------------
+    # Archived device rediscovery alerts
+    # --------------------------------------------------------
+
+    archived_device_alerts = [
+        event for event in events
+        if event[1] == "Archived Device Rediscovered"
+        and event[7] != "Resolved"
+    ]
 
     # --------------------------------------------------------
     # Dashboard statistics
@@ -430,6 +754,8 @@ def dashboard():
 
         events=events,
 
+        archived_device_alerts=archived_device_alerts,
+
         statistics=statistics,
 
         # Existing dashboard values
@@ -474,8 +800,11 @@ def dashboard():
 # NETWORK SCANNING
 # ============================================================
 
-@app.route("/scan")
+@app.route("/scan", methods=["POST"])
+@login_required
 def scan_network():
+
+    validate_csrf_token()
 
     print()
     print("=" * 60)
@@ -521,6 +850,7 @@ def scan_network():
 # ============================================================
 
 @app.route("/timeline")
+@login_required
 def forensic_timeline():
 
     observations = get_observations()
@@ -538,6 +868,7 @@ def forensic_timeline():
 # ============================================================
 
 @app.route("/event/<int:event_id>/report")
+@login_required
 def generate_event_report(event_id):
 
     event = get_security_event(event_id)
@@ -569,6 +900,7 @@ def generate_event_report(event_id):
 # ============================================================
 
 @app.route("/event/<int:event_id>")
+@login_required
 def event_investigation(event_id):
 
     event = get_security_event(event_id)
@@ -581,6 +913,8 @@ def event_investigation(event_id):
 
     device = get_device_by_mac(mac_address)
 
+    device_archive_status = get_device_archive_status(mac_address)
+
     observations = get_device_observations(mac_address)
 
     return render_template(
@@ -589,6 +923,8 @@ def event_investigation(event_id):
         event=event,
 
         device=device,
+
+        device_archive_status=device_archive_status,
 
         observations=observations,
 
@@ -601,7 +937,10 @@ def event_investigation(event_id):
 # ============================================================
 
 @app.route("/event/<int:event_id>/update", methods=["POST"])
+@login_required
 def update_security_event(event_id):
+
+    validate_csrf_token()
 
     # --------------------------------------------------------
     # Allowed values
@@ -770,7 +1109,896 @@ def update_security_event(event_id):
         )
     )
 
+
 # ============================================================
+# DEVICE MANAGEMENT
+# ============================================================
+
+@app.route("/devices")
+@login_required
+def device_management():
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT
+                d.id,
+                d.ip_address,
+                d.mac_address,
+                d.hostname,
+                d.status,
+                d.first_seen,
+                d.last_seen,
+                d.is_archived,
+                d.archived_at,
+                COALESCE(a.device_name, ''),
+                COALESCE(a.owner_type, ''),
+                COALESCE(a.status, 'Not Authorized')
+            FROM devices d
+            LEFT JOIN authorized_devices a
+                ON UPPER(TRIM(d.mac_address)) =
+                   UPPER(TRIM(a.mac_address))
+            ORDER BY d.is_archived ASC, d.last_seen DESC
+        """)
+
+        devices = cursor.fetchall()
+
+        # Retrieve every registered authorization, including
+        # devices that have not yet been discovered.
+        cursor.execute("""
+            SELECT
+                a.mac_address,
+                a.device_name,
+                a.owner_type,
+                a.status,
+                a.authorized_at,
+                a.authorized_by,
+                a.deactivated_at,
+                a.deactivated_by,
+                d.id,
+                d.ip_address,
+                d.status,
+                d.is_archived,
+                d.last_seen
+            FROM authorized_devices a
+            LEFT JOIN devices d
+                ON UPPER(TRIM(a.mac_address)) =
+                   UPPER(TRIM(d.mac_address))
+            ORDER BY a.device_name COLLATE NOCASE
+        """)
+
+        authorized_registry = cursor.fetchall()
+
+        cursor.execute("""
+            SELECT
+                mac_address,
+                action,
+                administrator_username,
+                details,
+                timestamp
+            FROM device_management_audit
+            ORDER BY id DESC
+            LIMIT 100
+        """)
+
+        audit_entries = cursor.fetchall()
+
+    finally:
+        connection.close()
+
+    return render_template(
+        "devices.html",
+        devices=devices,
+        authorized_registry=authorized_registry,
+        audit_entries=audit_entries
+    )
+
+
+
+@app.route("/device-management/audit", methods=["GET"])
+@login_required
+def device_management_audit_viewer():
+    """Display searchable, read-only device-management audit history."""
+
+    search_term = request.args.get("q", "").strip()[:100]
+    selected_action = request.args.get("action", "").strip()
+
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except ValueError:
+        page = 1
+
+    audit_data = get_device_management_audit(
+        search_term=search_term,
+        action=selected_action,
+        page=page,
+        per_page=50
+    )
+
+    return render_template(
+        "device_management_audit.html",
+        audit_data=audit_data,
+        search_term=search_term
+    )
+
+
+@app.route("/device-management/audit/export", methods=["GET"])
+@login_required
+def export_device_management_audit():
+    """Export all matching device-management audit records with integrity metadata."""
+
+    search_term = request.args.get("q", "").strip()[:100]
+    selected_action = request.args.get("action", "").strip()[:100]
+
+    # Retrieve every matching record using the existing tested pagination helper.
+    first_page = get_device_management_audit(
+        search_term=search_term,
+        action=selected_action,
+        page=1,
+        per_page=100
+    )
+
+    records = list(first_page["records"])
+    total_pages = first_page["total_pages"]
+
+    for page_number in range(2, total_pages + 1):
+        page_data = get_device_management_audit(
+            search_term=search_term,
+            action=first_page["selected_action"],
+            page=page_number,
+            per_page=100
+        )
+        records.extend(page_data["records"])
+
+    export_time = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    csv_buffer = io.StringIO(newline="")
+    writer = csv.writer(csv_buffer)
+
+    writer.writerow([
+        "Audit ID",
+        "Device ID",
+        "MAC Address",
+        "Action",
+        "Administrator ID",
+        "Administrator Username",
+        "Details",
+        "Timestamp (UTC)"
+    ])
+
+    for record in records:
+        writer.writerow(record)
+
+    csv_bytes = csv_buffer.getvalue().encode("utf-8-sig")
+    csv_hash = hashlib.sha256(csv_bytes).hexdigest()
+
+    manifest = (
+        "DEVICE MANAGEMENT AUDIT EXPORT\n"
+        "===============================\n"
+        f"Generated (UTC): {export_time}\n"
+        f"Search filter: {search_term or 'None'}\n"
+        f"Action filter: {first_page['selected_action'] or 'None'}\n"
+        f"Records exported: {len(records)}\n"
+        f"CSV filename: device_management_audit.csv\n"
+        f"CSV SHA-256: {csv_hash}\n"
+        "\n"
+        "This export is a read-only snapshot of matching audit records.\n"
+        "The SHA-256 value verifies the integrity of the CSV file.\n"
+        "It does not independently prove the authenticity of the source records.\n"
+    )
+
+    package_buffer = io.BytesIO()
+
+    with zipfile.ZipFile(
+        package_buffer,
+        mode="w",
+        compression=zipfile.ZIP_DEFLATED
+    ) as archive:
+        archive.writestr("device_management_audit.csv", csv_bytes)
+        archive.writestr("export_manifest.txt", manifest)
+
+    package_buffer.seek(0)
+
+    filename = (
+        "device_management_audit_"
+        + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        + ".zip"
+    )
+
+    response = send_file(
+        package_buffer,
+        mimetype="application/zip",
+        as_attachment=True,
+        download_name=filename
+    )
+    response.headers["X-Audit-CSV-SHA256"] = csv_hash
+    response.headers["Cache-Control"] = "no-store"
+
+    return response
+
+
+
+@app.route("/device-management/audit/export/pdf", methods=["GET"])
+@login_required
+def export_device_management_audit_pdf():
+    """Download all matching audit records as a PDF report."""
+
+    search_term = request.args.get("q", "").strip()[:100]
+    selected_action = request.args.get("action", "").strip()[:100]
+
+    first_page = get_device_management_audit(
+        search_term=search_term,
+        action=selected_action,
+        page=1,
+        per_page=100
+    )
+
+    records = list(first_page["records"])
+
+    for page_number in range(2, first_page["total_pages"] + 1):
+        page_data = get_device_management_audit(
+            search_term=search_term,
+            action=first_page["selected_action"],
+            page=page_number,
+            per_page=100
+        )
+        records.extend(page_data["records"])
+
+    generated_at = datetime.now(timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+    pdf_buffer = generate_device_management_audit_pdf(
+        records=records,
+        search_term=search_term,
+        selected_action=first_page["selected_action"],
+        generated_at=generated_at
+    )
+
+    pdf_bytes = pdf_buffer.getvalue()
+    pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
+    pdf_buffer.seek(0)
+
+    filename = (
+        "device_management_audit_"
+        + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        + ".pdf"
+    )
+
+    response = send_file(
+        pdf_buffer,
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=filename
+    )
+
+    response.headers["X-Audit-PDF-SHA256"] = pdf_hash
+    response.headers["Cache-Control"] = "no-store"
+
+    return response
+
+
+@app.route("/devices/authorize", methods=["POST"])
+@login_required
+def authorize_device_route():
+
+    validate_csrf_token()
+
+    mac_address = request.form.get("mac_address", "").strip()
+    device_name = request.form.get("device_name", "").strip()
+
+    if not mac_address or not device_name:
+        flash("MAC address and device name are required.", "error")
+        return redirect(url_for("device_management"))
+
+    if len(device_name) > 100:
+        flash("Device name must not exceed 100 characters.", "error")
+        return redirect(url_for("device_management"))
+
+    try:
+        result = authorize_device(
+            mac_address,
+            device_name,
+            session["administrator_id"],
+            session["administrator_username"]
+        )
+
+        if result:
+            flash("Device authorized successfully.", "success")
+        else:
+            flash("Device is already authorized or was not found.", "warning")
+
+    except ValueError as error:
+        flash(str(error), "error")
+
+    return redirect(url_for("device_management"))
+
+
+@app.route("/devices/deactivate", methods=["POST"])
+@login_required
+def deactivate_device_route():
+
+    validate_csrf_token()
+
+    mac_address = request.form.get("mac_address", "").strip()
+
+    if not mac_address:
+        flash("MAC address is required.", "error")
+        return redirect(url_for("device_management"))
+
+    try:
+        result = deactivate_device_authorization(
+            mac_address,
+            session["administrator_id"],
+            session["administrator_username"]
+        )
+
+        if result:
+            flash("Device authorization deactivated.", "success")
+        else:
+            flash("No active authorization was found.", "warning")
+
+    except ValueError as error:
+        flash(str(error), "error")
+
+    return redirect(url_for("device_management"))
+
+
+@app.route("/devices/archive", methods=["POST"])
+@login_required
+def archive_device_route():
+
+    validate_csrf_token()
+
+    mac_address = request.form.get("mac_address", "").strip()
+
+    if not mac_address:
+        flash("MAC address is required.", "error")
+        return redirect(url_for("device_management"))
+
+    try:
+        result = archive_device(
+            mac_address,
+            session["administrator_id"],
+            session["administrator_username"]
+        )
+
+        if result:
+            flash("Device archived. Historical records were preserved.", "success")
+        else:
+            flash("Device was not found or is already archived.", "warning")
+
+    except ValueError as error:
+        flash(str(error), "error")
+
+    return redirect(url_for("device_management"))
+
+
+@app.route("/devices/restore", methods=["POST"])
+@login_required
+def restore_device_route():
+
+    validate_csrf_token()
+
+    mac_address = request.form.get("mac_address", "").strip()
+    review_notes = request.form.get("review_notes", "").strip()
+    submitted_event_id = request.form.get("event_id", "").strip()
+
+    if not mac_address:
+        flash("MAC address is required.", "error")
+        return redirect(url_for("device_management"))
+
+    if len(review_notes) < 10:
+        flash(
+            "Please provide a meaningful restoration justification "
+            "of at least 10 characters.",
+            "error"
+        )
+        return redirect(url_for("device_management"))
+
+    if len(review_notes) > 2000:
+        flash("Restoration justification cannot exceed 2000 characters.", "error")
+        return redirect(url_for("device_management"))
+
+    event_id = None
+
+    if submitted_event_id:
+        try:
+            event_id = int(submitted_event_id)
+        except ValueError:
+            flash("Invalid security event reference.", "error")
+            return redirect(url_for("device_management"))
+
+        related_event = get_security_event(event_id)
+
+        if (
+            related_event is None
+            or related_event[3].upper().strip() != mac_address.upper().strip()
+        ):
+            flash(
+                "The referenced security event does not belong to this device.",
+                "error"
+            )
+            return redirect(url_for("device_management"))
+
+    try:
+        result = restore_device(
+            mac_address,
+            session["administrator_id"],
+            session["administrator_username"],
+            review_notes
+        )
+
+        if result:
+            flash(
+                "Device restored. The restoration justification "
+                "has been recorded in the management audit.",
+                "success"
+            )
+        else:
+            flash("Device was not found or is not archived.", "warning")
+
+    except ValueError as error:
+        flash(str(error), "error")
+        result = False
+
+    if result and event_id is not None:
+        return redirect(
+            url_for("event_investigation", event_id=event_id)
+        )
+
+    return redirect(url_for("device_management"))
+
+
+
+# ============================================================
+# CRYPTOGRAPHIC DEVICE ENROLLMENT
+# ============================================================
+
+def get_pending_device_identities():
+    """Return pending cryptographic identities for administrator review."""
+
+    connection = get_connection()
+
+    try:
+        return connection.execute("""
+            SELECT
+                identity_id,
+                device_name,
+                key_fingerprint,
+                created_at,
+                status
+            FROM device_identities
+            WHERE status = 'PENDING'
+            ORDER BY created_at ASC
+        """).fetchall()
+
+    finally:
+        connection.close()
+
+
+@app.route(
+    "/device-identities/enrollment",
+    methods=["GET", "POST"]
+)
+@login_required
+def device_identity_enrollment():
+
+    administrator_id = session.get("administrator_id")
+
+    if not is_active_administrator(administrator_id):
+        session.clear()
+        flash(
+            "Your administrator account is inactive. Please contact an administrator.",
+            "error"
+        )
+        return redirect(url_for("login"))
+
+    invitation = None
+
+    if request.method == "POST":
+        validate_csrf_token()
+
+        submitted_lifetime = request.form.get(
+            "lifetime_minutes",
+            "10"
+        )
+
+        allowed_lifetimes = {"5", "10", "15", "30"}
+
+        if submitted_lifetime not in allowed_lifetimes:
+            flash("Select a valid invitation lifetime.", "error")
+        else:
+            try:
+                invitation = create_enrollment_invitation(
+                    administrator_id,
+                    int(submitted_lifetime)
+                )
+
+            except ValueError as error:
+                flash(str(error), "error")
+
+            except Exception:
+                flash(
+                    "The enrollment invitation could not be created.",
+                    "error"
+                )
+
+    pending_identities = get_pending_device_identities()
+
+    response = app.make_response(render_template(
+        "device_enrollment.html",
+        pending_identities=pending_identities,
+        invitation=invitation
+    ))
+
+    # Protect the one-time invitation token displayed in this response.
+    response.headers["Cache-Control"] = (
+        "no-store, no-cache, must-revalidate, private"
+    )
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+
+    return response
+
+
+@app.route(
+    "/api/v1/device-enrollment",
+    methods=["POST"]
+)
+def api_device_enrollment():
+
+    if not request.is_json:
+        return jsonify({
+            "success": False,
+            "error": "Content-Type must be application/json."
+        }), 400
+
+    payload = request.get_json(silent=True)
+
+    if not isinstance(payload, dict):
+        return jsonify({
+            "success": False,
+            "error": "A valid JSON object is required."
+        }), 400
+
+    required_fields = {
+        "invitation_token",
+        "public_key",
+        "device_name"
+    }
+
+    if set(payload.keys()) != required_fields:
+        return jsonify({
+            "success": False,
+            "error": "The request must contain invitation_token, public_key and device_name only."
+        }), 400
+
+    invitation_token = payload.get("invitation_token")
+    encoded_public_key = payload.get("public_key")
+    device_name = payload.get("device_name")
+
+    if not all(
+        isinstance(value, str)
+        for value in (
+            invitation_token,
+            encoded_public_key,
+            device_name
+        )
+    ):
+        return jsonify({
+            "success": False,
+            "error": "All enrollment fields must be text."
+        }), 400
+
+    if not 32 <= len(encoded_public_key) <= 128:
+        return jsonify({
+            "success": False,
+            "error": "Invalid public-key encoding."
+        }), 400
+
+    try:
+        public_key = base64.b64decode(
+            encoded_public_key,
+            validate=True
+        )
+
+        result = enroll_device_with_invitation(
+            invitation_token,
+            public_key,
+            device_name
+        )
+
+        return jsonify({
+            "success": True,
+            "message": "Device enrolled and awaiting administrator approval.",
+            "identity_id": result["identity_id"],
+            "fingerprint": result["fingerprint"],
+            "status": result["status"]
+        }), 201
+
+    except (ValueError, binascii.Error):
+        return jsonify({
+            "success": False,
+            "error": "Enrollment was rejected. Check the invitation and public-key details."
+        }), 400
+
+    except Exception:
+        return jsonify({
+            "success": False,
+            "error": "The enrollment request could not be processed."
+        }), 500
+
+
+@app.route(
+    "/device-identities/<identity_id>/approve",
+    methods=["POST"]
+)
+@login_required
+def approve_device_identity(identity_id):
+
+    validate_csrf_token()
+
+    administrator_id = session.get("administrator_id")
+
+    if not is_active_administrator(administrator_id):
+        session.clear()
+        flash(
+            "Your administrator account is inactive. Please log in again.",
+            "error"
+        )
+        return redirect(url_for("login"))
+
+    try:
+        set_identity_status(
+            identity_id,
+            "ACTIVE",
+            administrator_id
+        )
+
+        flash(
+            "Device identity approved and activated successfully.",
+            "success"
+        )
+
+    except ValueError as error:
+        flash(str(error), "error")
+
+    except Exception:
+        flash(
+            "The device identity could not be approved.",
+            "error"
+        )
+
+    return redirect(url_for("device_identity_enrollment"))
+
+
+
+# ============================================================
+# CRYPTOGRAPHIC DEVICE AUTHENTICATION API
+# ============================================================
+
+@app.route(
+    "/api/v1/device-authentication/challenge",
+    methods=["POST"]
+)
+def api_device_authentication_challenge():
+
+    if not request.is_json:
+        return jsonify({
+            "success": False,
+            "error": "Content-Type must be application/json."
+        }), 400
+
+    payload = request.get_json(silent=True)
+
+    if not isinstance(payload, dict):
+        return jsonify({
+            "success": False,
+            "error": "A valid JSON object is required."
+        }), 400
+
+    if set(payload.keys()) != {"identity_id"}:
+        return jsonify({
+            "success": False,
+            "error": "The request must contain identity_id only."
+        }), 400
+
+    identity_id = payload.get("identity_id")
+
+    if (
+        not isinstance(identity_id, str)
+        or not identity_id
+        or len(identity_id) > 64
+    ):
+        return jsonify({
+            "success": False,
+            "error": "Invalid identity identifier."
+        }), 400
+
+    try:
+        result = issue_authentication_challenge(identity_id)
+
+        response = jsonify({
+            "success": True,
+            "identity_id": result["identity_id"],
+            "challenge_id": result["challenge_id"],
+            "challenge": result["challenge"],
+            "signed_message": result["signed_message"],
+            "issued_at": result["issued_at"],
+            "expires_at": result["expires_at"]
+        })
+
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+
+        return response, 200
+
+    except ValueError:
+        return jsonify({
+            "success": False,
+            "error": "Challenge request rejected. Verify device identity and approval status."
+        }), 400
+
+    except Exception:
+        app.logger.exception(
+            "Device authentication challenge could not be issued."
+        )
+
+        return jsonify({
+            "success": False,
+            "error": "The authentication challenge could not be issued."
+        }), 500
+
+
+@app.route(
+    "/api/v1/device-authentication/verify",
+    methods=["POST"]
+)
+def api_device_authentication_verify():
+
+    if not request.is_json:
+        return jsonify({
+            "success": False,
+            "error": "Content-Type must be application/json."
+        }), 400
+
+    payload = request.get_json(silent=True)
+
+    if not isinstance(payload, dict):
+        return jsonify({
+            "success": False,
+            "error": "A valid JSON object is required."
+        }), 400
+
+    required_fields = {
+        "identity_id",
+        "challenge_id",
+        "challenge",
+        "signature"
+    }
+
+    allowed_fields = required_fields | {"metadata"}
+
+    if (
+        not required_fields.issubset(payload.keys())
+        or set(payload.keys()) - allowed_fields
+    ):
+        return jsonify({
+            "success": False,
+            "error": "The authentication request contains missing or unsupported fields."
+        }), 400
+
+    identity_id = payload["identity_id"]
+    challenge_id = payload["challenge_id"]
+    encoded_challenge = payload["challenge"]
+    encoded_signature = payload["signature"]
+    metadata = payload.get("metadata", {})
+
+    if not all(
+        isinstance(value, str) and value
+        for value in (
+            identity_id,
+            challenge_id,
+            encoded_challenge,
+            encoded_signature
+        )
+    ):
+        return jsonify({
+            "success": False,
+            "error": "Authentication fields must be non-empty text."
+        }), 400
+
+    if len(identity_id) > 64 or len(challenge_id) > 64:
+        return jsonify({
+            "success": False,
+            "error": "Invalid authentication identifiers."
+        }), 400
+
+    if len(encoded_challenge) > 64 or len(encoded_signature) > 128:
+        return jsonify({
+            "success": False,
+            "error": "Invalid authentication data encoding."
+        }), 400
+
+    if not isinstance(metadata, dict):
+        return jsonify({
+            "success": False,
+            "error": "Metadata must be a JSON object."
+        }), 400
+
+    # The server determines the observed source IP.
+    # Endpoints cannot supply or override this value.
+    allowed_metadata = {
+        "mac_address",
+        "hostname",
+        "os_name",
+        "os_version"
+    }
+
+    if set(metadata.keys()) - allowed_metadata:
+        return jsonify({
+            "success": False,
+            "error": "Unsupported metadata field."
+        }), 400
+
+    clean_metadata = dict(metadata)
+    clean_metadata["ip_address"] = request.remote_addr
+
+    try:
+        challenge = base64.b64decode(
+            encoded_challenge,
+            validate=True
+        )
+
+        signature = base64.b64decode(
+            encoded_signature,
+            validate=True
+        )
+
+        result = verify_authentication(
+            identity_id=identity_id,
+            challenge_id=challenge_id,
+            challenge=challenge,
+            signature=signature,
+            metadata=clean_metadata
+        )
+
+        response = jsonify({
+            "success": True,
+            "authenticated": result["authenticated"],
+            "identity_id": result["identity_id"],
+            "verified_at": result["verified_at"]
+        })
+
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+
+        return response, 200
+
+    except (ValueError, binascii.Error):
+        return jsonify({
+            "success": False,
+            "authenticated": False,
+            "error": "Authentication rejected."
+        }), 401
+
+    except Exception:
+        app.logger.exception(
+            "Device authentication verification failed unexpectedly."
+        )
+
+        return jsonify({
+            "success": False,
+            "authenticated": False,
+            "error": "Authentication could not be processed."
+        }), 500
+
+
 # APPLICATION START
 # ============================================================
 

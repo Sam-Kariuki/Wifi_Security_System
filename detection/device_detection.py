@@ -1,7 +1,8 @@
 from monitor.device_discovery import discover_devices
 from database.database import (
     save_device,
-    update_device_status
+    update_device_status,
+    get_device_archive_status
 )
 from detection.authorized_devices import is_authorized
 from security.event_logger import (
@@ -10,15 +11,15 @@ from security.event_logger import (
 )
 
 
+
+
 def detect_devices():
     """
     Discover network devices and determine their authorization status.
 
-    Each device is classified as either Authorized or
-    Potentially Unauthorized.
-
-    The current status is saved in the devices table.
-    Unauthorized devices generate a security event.
+    Archived devices are flagged for administrator review.
+    Their existing status and archive state are preserved.
+    Every discovery is recorded in device observation history.
     """
 
     devices = discover_devices()
@@ -28,51 +29,92 @@ def detect_devices():
     for device in devices:
 
         ip_address = device["ip"]
-        mac_address = device["mac"]
+        mac_address = device["mac"].upper().strip()
 
-        # Check whether the device is authorized
-        if is_authorized(mac_address):
+        # Check the device's archive state before classification
+        archive_info = get_device_archive_status(mac_address)
 
-            status = "Authorized"
+        # Record the discovery and preserve observation history
+        save_device(
+            ip_address,
+            mac_address
+        )
 
-        else:
+        # Handle previously archived devices
+        if archive_info and archive_info["is_archived"]:
 
-            status = "Potentially Unauthorized"
+            status = "Archived — Review Required"
 
-            # Prevent duplicate security events
+            print(
+                f"Archived device observed again: {mac_address}. "
+                "Administrator review required."
+            )
+
+            # Record archived-device rediscovery without duplicates
             if not security_event_exists(
                 mac_address,
-                "Unauthorized Device"
+                "Archived Device Rediscovered"
             ):
 
                 log_security_event(
-                    event_type="Unauthorized Device",
+                    event_type="Archived Device Rediscovered",
                     ip_address=ip_address,
                     mac_address=mac_address,
                     severity="Medium",
                     description=(
-                        "A network device was detected but its "
-                        "MAC address is not registered as authorized."
+                        "A previously archived device was observed again. "
+                        "Administrator verification is required before "
+                        "the device can be restored."
                     )
                 )
 
             else:
 
                 print(
-                    f"Existing security event found for "
+                    f"Existing archived-device review event found for "
                     f"{mac_address}. No duplicate event created."
                 )
 
-        # Update the current status in the devices table
-        save_device(
-            ip_address,
-            mac_address
-        )
+        else:
 
-        update_device_status(
-            mac_address,
-            status
-        )
+            # Check whether the device is authorized
+            if is_authorized(mac_address):
+
+                status = "Authorized"
+
+            else:
+
+                status = "Potentially Unauthorized"
+
+                # Prevent duplicate unauthorized-device events
+                if not security_event_exists(
+                    mac_address,
+                    "Unauthorized Device"
+                ):
+
+                    log_security_event(
+                        event_type="Unauthorized Device",
+                        ip_address=ip_address,
+                        mac_address=mac_address,
+                        severity="Medium",
+                        description=(
+                            "A network device was detected but its "
+                            "MAC address is not registered as authorized."
+                        )
+                    )
+
+                else:
+
+                    print(
+                        f"Existing security event found for "
+                        f"{mac_address}. No duplicate event created."
+                    )
+
+            # Update status only for non-archived devices
+            update_device_status(
+                mac_address,
+                status
+            )
 
         results.append({
             "ip": ip_address,
@@ -81,6 +123,7 @@ def detect_devices():
         })
 
     return results
+
 
 
 def test_unauthorized_device():

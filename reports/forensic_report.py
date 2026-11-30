@@ -736,3 +736,355 @@ def generate_forensic_report(
 
 
     return report_path
+
+# ============================================================
+# DEVICE MANAGEMENT AUDIT PDF REPORT
+# ============================================================
+
+def generate_device_management_audit_pdf(
+    records,
+    search_term="",
+    selected_action="",
+    generated_at=None
+):
+    """
+    Generate a read-only PDF snapshot of device-management
+    audit records.
+
+    Returns an in-memory PDF buffer.
+    """
+
+    import csv
+    import hashlib
+    import io
+    import uuid
+    from collections import Counter
+    from datetime import datetime, timezone
+    from xml.sax.saxutils import escape
+
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        SimpleDocTemplate,
+        Paragraph,
+        Spacer,
+        Table,
+        TableStyle
+    )
+
+    records = list(records)
+    generated_at = generated_at or datetime.now(
+        timezone.utc
+    ).isoformat(timespec="seconds")
+
+    report_reference = (
+        "DMA-" + uuid.uuid4().hex[:12].upper()
+    )
+
+    # Hash a canonical CSV representation of the audit snapshot.
+    evidence_buffer = io.StringIO(newline="")
+    writer = csv.writer(evidence_buffer)
+
+    writer.writerow([
+        "Audit ID",
+        "Device ID",
+        "MAC Address",
+        "Action",
+        "Administrator ID",
+        "Administrator Username",
+        "Details",
+        "Timestamp (UTC)"
+    ])
+
+    for record in records:
+        writer.writerow(record)
+
+    evidence_hash = hashlib.sha256(
+        evidence_buffer.getvalue().encode("utf-8")
+    ).hexdigest()
+
+    output = io.BytesIO()
+
+    document = SimpleDocTemplate(
+        output,
+        pagesize=landscape(A4),
+        rightMargin=12 * mm,
+        leftMargin=12 * mm,
+        topMargin=16 * mm,
+        bottomMargin=16 * mm,
+        title="Device Management Audit Report",
+        author="Wi-Fi Security Monitoring Research Prototype",
+        subject="Read-only device-management audit evidence"
+    )
+
+    styles = getSampleStyleSheet()
+
+    title_style = ParagraphStyle(
+        "AuditPDFTitle",
+        parent=styles["Title"],
+        alignment=TA_CENTER,
+        fontSize=17,
+        spaceAfter=5
+    )
+
+    subtitle_style = ParagraphStyle(
+        "AuditPDFSubtitle",
+        parent=styles["Normal"],
+        alignment=TA_CENTER,
+        fontSize=9,
+        textColor=colors.grey,
+        spaceAfter=14
+    )
+
+    heading_style = ParagraphStyle(
+        "AuditPDFHeading",
+        parent=styles["Heading2"],
+        fontSize=11,
+        spaceBefore=9,
+        spaceAfter=6
+    )
+
+    body_style = ParagraphStyle(
+        "AuditPDFBody",
+        parent=styles["Normal"],
+        fontSize=8,
+        leading=11,
+        wordWrap="CJK"
+    )
+
+    cell_style = ParagraphStyle(
+        "AuditPDFCell",
+        parent=body_style,
+        fontSize=6.5,
+        leading=8
+    )
+
+    header_style = ParagraphStyle(
+        "AuditPDFHeader",
+        parent=cell_style,
+        fontName="Helvetica-Bold",
+        textColor=colors.white
+    )
+
+    story = []
+
+    story.append(Paragraph(
+        "DEVICE MANAGEMENT AUDIT REPORT",
+        title_style
+    ))
+
+    story.append(Paragraph(
+        "WI-FI SECURITY MONITORING AND FORENSIC ANALYSIS",
+        subtitle_style
+    ))
+
+    story.append(Paragraph(
+        "1. Report Information",
+        heading_style
+    ))
+
+    metadata = [
+        ["Report Reference", report_reference],
+        ["Generated (UTC)", generated_at],
+        ["Search Filter", search_term or "None"],
+        ["Action Filter", selected_action or "All actions"],
+        ["Total Records", str(len(records))]
+    ]
+
+    metadata_table = Table(
+        [
+            [
+                Paragraph(escape(str(row[0])), body_style),
+                Paragraph(escape(str(row[1])), body_style)
+            ]
+            for row in metadata
+        ],
+        colWidths=[48 * mm, 215 * mm]
+    )
+
+    metadata_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.lightgrey),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
+    ]))
+
+    story.append(metadata_table)
+
+    story.append(Paragraph(
+        "2. Audit Action Summary",
+        heading_style
+    ))
+
+    action_counts = Counter(str(record[3]) for record in records)
+
+    summary_data = [[
+        Paragraph("Action", header_style),
+        Paragraph("Number of Records", header_style)
+    ]]
+
+    if action_counts:
+        for action, count in sorted(action_counts.items()):
+            summary_data.append([
+                Paragraph(escape(action), body_style),
+                Paragraph(str(count), body_style)
+            ])
+    else:
+        summary_data.append([
+            Paragraph("No matching records", body_style),
+            Paragraph("0", body_style)
+        ])
+
+    summary_table = Table(
+        summary_data,
+        colWidths=[130 * mm, 45 * mm],
+        repeatRows=1
+    )
+
+    summary_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#172554")),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
+    ]))
+
+    story.append(summary_table)
+
+    story.append(Paragraph(
+        "3. Detailed Device Management Audit Records",
+        heading_style
+    ))
+
+    headers = [
+        "Audit ID",
+        "Device ID",
+        "MAC Address",
+        "Action",
+        "Admin ID",
+        "Administrator",
+        "Details / Justification",
+        "Timestamp (UTC)"
+    ]
+
+    detail_data = [[
+        Paragraph(escape(header), header_style)
+        for header in headers
+    ]]
+
+    for record in records:
+        detail_data.append([
+            Paragraph(
+                escape(str(value if value is not None else "N/A")),
+                cell_style
+            )
+            for value in record
+        ])
+
+    if not records:
+        detail_data.append([
+            Paragraph("No matching audit records.", body_style),
+            "", "", "", "", "", "", ""
+        ])
+
+    detail_table = Table(
+        detail_data,
+        colWidths=[
+            12 * mm,
+            14 * mm,
+            30 * mm,
+            32 * mm,
+            16 * mm,
+            27 * mm,
+            80 * mm,
+            52 * mm
+        ],
+        repeatRows=1,
+        splitByRow=1
+    )
+
+    detail_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#172554")),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4)
+    ]))
+
+    story.append(detail_table)
+
+    story.append(Paragraph(
+        "4. Forensic Integrity and Evidence Handling",
+        heading_style
+    ))
+
+    integrity_text = (
+        "The SHA-256 digest below represents the canonical CSV "
+        "serialization of the audit records included in this report. "
+        "It can be used to compare the same audit-record snapshot "
+        "against a separately preserved copy. "
+        "It does not independently establish the authenticity, "
+        "completeness or origin of the source database records."
+    )
+
+    story.append(Paragraph(integrity_text, body_style))
+    story.append(Spacer(1, 5))
+
+    story.append(Paragraph(
+        "<b>Audit Snapshot SHA-256:</b><br/>"
+        + evidence_hash,
+        body_style
+    ))
+
+    story.append(Spacer(1, 8))
+
+    limitation_text = (
+        "This report is a read-only export of records returned by "
+        "the system's audit query at generation time. It does not "
+        "alter historical records. The report should be retained "
+        "with its source evidence and handled according to the "
+        "institution's evidence-preservation procedures. "
+        "The system is a research prototype and this export is "
+        "not a substitute for independent forensic validation."
+    )
+
+    story.append(Paragraph(
+        "<b>Evidence Handling and Limitations</b><br/>"
+        + limitation_text,
+        body_style
+    ))
+
+    def draw_page(canvas, doc):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.grey)
+        canvas.drawString(
+            12 * mm,
+            8 * mm,
+            f"Report: {report_reference} | Research Prototype"
+        )
+        canvas.drawRightString(
+            landscape(A4)[0] - 12 * mm,
+            8 * mm,
+            f"Page {doc.page}"
+        )
+        canvas.restoreState()
+
+    document.build(
+        story,
+        onFirstPage=draw_page,
+        onLaterPages=draw_page
+    )
+
+    output.seek(0)
+    return output

@@ -237,6 +237,53 @@
         }
 
 
+/* ====================================================
+   ARCHIVED DEVICE ALERTS
+   ==================================================== */
+
+.archived-alert {
+    border-left: 5px solid #d97706;
+    background: #fffbeb;
+    padding: 16px;
+    margin-bottom: 14px;
+    border-radius: 6px;
+}
+
+.archived-alert h3 {
+    margin: 0 0 10px 0;
+    color: #92400e;
+    font-size: 16px;
+}
+
+.archived-alert p {
+    margin: 6px 0;
+    font-size: 14px;
+}
+
+.archived-alert .alert-description {
+    color: #475569;
+    margin-top: 10px;
+}
+
+.archived-alert-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 15px;
+}
+
+.review-label {
+    display: inline-block;
+    background: #fef3c7;
+    color: #92400e;
+    padding: 5px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: bold;
+}
+
         /* ====================================================
            EVENT STATUS
            ==================================================== */
@@ -435,7 +482,7 @@
         .chart-container {
             height: 220px;
         }
-        
+
         /* ====================================================
            SECURITY ANALYTICS
            ==================================================== */
@@ -514,14 +561,23 @@
     <div class="controls">
 
 
-        <a
-            href="{{ url_for('scan_network') }}"
-            class="button"
+        <form
+           method="POST"
+            action="{{ url_for('scan_network') }}"
+           style="display: inline;"
+       >
+
+       <input
+        type="hidden"
+        name="csrf_token"
+        value="{{ csrf_token() }}"
         >
 
-            🔄 SCAN NETWORK
+    <button type="submit" class="button">
+        🔄 SCAN NETWORK
+    </button>
 
-        </a>
+</form>
 
 
         <a
@@ -533,8 +589,44 @@
 
         </a>
 
+        <a
+            href="{{ url_for('device_identity_enrollment') }}"
+            class="button secondary"
+        >
+
+            🔐 DEVICE IDENTITY ENROLLMENT
+
+        </a>
+
+        <a
+            href="{{ url_for('device_management') }}"
+            class="button secondary"
+        >
+
+            🖥️ DEVICE MANAGEMENT
+
+        </a>
+
 
     </div>
+
+<form
+    method="POST"
+    action="{{ url_for('logout') }}"
+    style="display: inline;"
+>
+
+    <input
+        type="hidden"
+        name="csrf_token"
+        value="{{ csrf_token() }}"
+    >
+
+    <button type="submit" class="button">
+        LOGOUT
+    </button>
+
+</form>
 
 
     <!-- ====================================================
@@ -640,6 +732,55 @@
     </div>
 
 </div>
+
+<!-- ====================================================
+     ARCHIVED DEVICE REDISCOVERY ALERTS
+     ==================================================== -->
+
+{% if archived_device_alerts %}
+<div class="section">
+
+    <div class="archived-alert-heading">
+        <h2>Archived Device Rediscovery Alerts</h2>
+
+        <span class="review-label">
+            {{ archived_device_alerts|length }} Awaiting Review
+        </span>
+    </div>
+
+    <p>
+        Previously archived devices have been observed again.
+        Administrator verification is required before restoration.
+    </p>
+
+    {% for event in archived_device_alerts %}
+
+    <div class="archived-alert">
+
+        <h3>Archived Device Observed Again</h3>
+
+        <p><strong>Event ID:</strong> {{ event[0] }}</p>
+        <p><strong>IP Address:</strong> {{ event[2] or "N/A" }}</p>
+        <p><strong>MAC Address:</strong> {{ event[3] or "N/A" }}</p>
+        <p><strong>Detected:</strong> {{ event[4] }}</p>
+        <p><strong>Severity:</strong> {{ event[5] }}</p>
+        <p><strong>Status:</strong> {{ event[7] }}</p>
+
+        <p class="alert-description">
+            {{ event[6] }}
+        </p>
+
+        <a href="{{ url_for('event_investigation', event_id=event[0]) }}"
+           class="view-button">
+            REVIEW EVENT
+        </a>
+
+    </div>
+
+    {% endfor %}
+
+</div>
+{% endif %}
 
     <!-- ====================================================
          CURRENT NETWORK DEVICES
@@ -1243,7 +1384,7 @@
 </div>
 
 
-    
+
 
 <!-- ====================================================
      DASHBOARD CHARTS

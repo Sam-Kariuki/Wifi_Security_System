@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+    <title>Device Identity Enrollment | Wi-Fi Security System</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            font-family: Arial, Helvetica, sans-serif;
+            background: #f4f6f8;
+            color: #1f2937;
+        }
+        header {
+            background: #172554;
+            color: white;
+            padding: 24px;
+        }
+        header h1 { margin: 0 0 8px; }
+        header p { margin: 0; }
+        .container {
+            width: 94%;
+            max-width: 1200px;
+            margin: 25px auto;
+        }
+        .section {
+            background: white;
+            padding: 22px;
+            margin-bottom: 22px;
+            border-radius: 8px;
+            box-shadow: 0 2px 8px rgba(0,0,0,.08);
+        }
+        h2 { color: #172554; margin-top: 0; }
+        .button {
+            display: inline-block;
+            padding: 10px 15px;
+            border: 0;
+            border-radius: 5px;
+            background: #2563eb;
+            color: white;
+            text-decoration: none;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        .secondary { background: #475569; }
+        .success { background: #15803d; }
+        .message {
+            padding: 12px;
+            margin-bottom: 12px;
+            border-radius: 5px;
+            color: white;
+            background: #475569;
+        }
+        .message.success { background: #15803d; }
+        .message.error { background: #b91c1c; }
+        .message.warning { background: #b45309; }
+        label {
+            display: block;
+            font-weight: bold;
+            margin: 12px 0 6px;
+        }
+        select, textarea {
+            width: 100%;
+            max-width: 650px;
+            padding: 10px;
+            border: 1px solid #cbd5e1;
+            border-radius: 5px;
+            font: inherit;
+        }
+        textarea {
+            min-height: 90px;
+            overflow-wrap: anywhere;
+            resize: vertical;
+        }
+        .notice {
+            padding: 14px;
+            background: #fff7ed;
+            border-left: 4px solid #ea580c;
+            margin: 12px 0;
+            line-height: 1.5;
+        }
+        .token-box {
+            padding: 14px;
+            background: #f1f5f9;
+            border-radius: 6px;
+            overflow-wrap: anywhere;
+            font-family: monospace;
+            user-select: all;
+        }
+        .table-container { overflow-x: auto; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            min-width: 750px;
+        }
+        th, td {
+            padding: 12px;
+            border-bottom: 1px solid #e2e8f0;
+            text-align: left;
+            vertical-align: top;
+        }
+        th { background: #eff6ff; }
+        .status {
+            display: inline-block;
+            padding: 4px 8px;
+            border-radius: 4px;
+            background: #fef3c7;
+            color: #92400e;
+            font-weight: bold;
+        }
+        .controls {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 18px;
+        }
+        .muted { color: #64748b; }
+        @media (max-width: 600px) {
+            header { padding: 18px; }
+            .section { padding: 16px; }
+        }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Cryptographic Device Enrollment</h1>
+    <p>Manage endpoint identity invitations and administrator approval.</p>
+</header>
+
+<main class="container">
+    <div class="controls">
+        <a class="button secondary" href="{{ url_for('dashboard') }}">Dashboard</a>
+        <a class="button secondary" href="{{ url_for('device_management') }}">MAC Device Management</a>
+    </div>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+            <div class="message {{ category }}">{{ message }}</div>
+        {% endfor %}
+    {% endwith %}
+
+    <section class="section">
+        <h2>Create Enrollment Invitation</h2>
+        <p>
+            Generate a short-lived, single-use invitation for an endpoint.
+            The endpoint must submit its Ed25519 public key.
+        </p>
+
+        <form method="POST" action="{{ url_for('device_identity_enrollment') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <label for="lifetime_minutes">Invitation lifetime</label>
+            <select id="lifetime_minutes" name="lifetime_minutes">
+                <option value="5">5 minutes</option>
+                <option value="10" selected>10 minutes</option>
+                <option value="15">15 minutes</option>
+                <option value="30">30 minutes</option>
+            </select>
+
+            <p>
+                <button class="button" type="submit">Generate Invitation</button>
+            </p>
+        </form>
+
+        {% if invitation %}
+            <div class="notice">
+                <strong>Important:</strong>
+                This invitation token is displayed in this response only.
+                Share it securely with the intended endpoint administrator.
+                It expires at {{ invitation.expires_at }} and can be used once.
+                Do not include it in screenshots, reports, URLs, or public messages.
+            </div>
+
+            <label for="invitation-token">One-time invitation token</label>
+            <textarea id="invitation-token" readonly
+                      autocomplete="off"
+                      spellcheck="false">{{ invitation.token }}</textarea>
+            <p class="muted">
+                Created: {{ invitation.created_at }}
+                · Lifetime: {{ invitation.lifetime_minutes }} minutes
+            </p>
+        {% endif %}
+    </section>
+
+    <section class="section">
+        <h2>Pending Device Identities</h2>
+        <p>
+            Newly enrolled endpoints remain pending until an administrator
+            explicitly approves them.
+        </p>
+
+        {% if pending_identities %}
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Identity ID</th>
+                            <th>Device Name</th>
+                            <th>Public-Key Fingerprint</th>
+                            <th>Registered</th>
+                            <th>Status</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for device in pending_identities %}
+                            <tr>
+                                <td>{{ device[0] }}</td>
+                                <td>{{ device[1] }}</td>
+                                <td><code>{{ device[2] }}</code></td>
+                                <td>{{ device[3] }}</td>
+                                <td><span class="status">{{ device[4] }}</span></td>
+                                <td>
+                                    <form method="POST"
+                                          action="{{ url_for('approve_device_identity', identity_id=device[0]) }}"
+                                          onsubmit="return confirm('Approve and activate this device identity?');">
+                                        <input type="hidden" name="csrf_token"
+                                               value="{{ csrf_token() }}">
+                                        <button class="button success" type="submit">
+                                            Approve
+                                        </button>
+                                    </form>
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <p class="muted">There are currently no pending device identities.</p>
+        {% endif %}
+    </section>
+
+    <section class="section">
+        <h2>Enrollment Security Notes</h2>
+        <ul>
+            <li>Only the endpoint public key is submitted to the server.</li>
+            <li>The endpoint private key must remain on the endpoint.</li>
+            <li>Invitation tokens are single-use and expire automatically.</li>
+            <li>Enrollment does not automatically authorize a device.</li>
+            <li>Approval and identity status changes are recorded in the audit trail.</li>
+            <li>Cryptographic identity records remain separate from historical MAC-based records.</li>
+        </ul>
+    </section>
+</main>
+</body>
+</html>
