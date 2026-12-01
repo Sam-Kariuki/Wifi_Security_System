@@ -1,3 +1,4 @@
+from monitor.mac_analysis import analyze_mac_address
 from monitor.device_discovery import discover_devices
 from database.database import (
     save_device,
@@ -116,10 +117,15 @@ def detect_devices():
                 status
             )
 
+        mac_analysis = analyze_mac_address(mac_address)
+
         results.append({
             "ip": ip_address,
             "mac": mac_address,
-            "status": status
+            "status": status,
+            "vendor": mac_analysis["vendor"],
+            "address_type": mac_analysis["address_type"],
+            "mac_assessment": mac_analysis["mac_assessment"],
         })
 
     return results

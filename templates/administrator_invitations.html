@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Administrator Invitations</title>
+    <style>
+        body { margin: 0; padding: 30px 15px; background: #f1f5f9;
+               color: #1e293b; font-family: Arial, sans-serif; }
+        main { max-width: 650px; margin: 35px auto; padding: 30px;
+               background: white; border-radius: 10px; }
+        label { display: block; margin: 18px 0 8px; font-weight: bold; }
+        select, button, textarea { width: 100%; padding: 12px;
+               border: 1px solid #cbd5e1; border-radius: 6px;
+               font-size: 15px; box-sizing: border-box; }
+        button { margin-top: 20px; background: #1d4ed8; color: white;
+                 border: 0; cursor: pointer; font-weight: bold; }
+        textarea { min-height: 90px; overflow-wrap: anywhere; }
+        .message { padding: 12px; margin: 12px 0; border-radius: 6px;
+                   background: #e2e8f0; }
+        .success { background: #dcfce7; }
+        .danger { background: #fee2e2; }
+        a { color: #1d4ed8; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Administrator Invitations</h1>
+    <p>Create a single-use invitation for a new administrator.</p>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+            <div class="message {{ category }}">{{ message }}</div>
+        {% endfor %}
+    {% endwith %}
+
+    {% if invitation %}
+        <h2>New invitation token</h2>
+        <p>Copy this token and share it securely with the intended recipient.</p>
+        <textarea readonly id="invitation-token">{{ invitation.token }}</textarea>
+        <p>Expires: {{ invitation.expires_at|eat_datetime }}</p>
+        <p>Validity: {{ invitation.lifetime_minutes }} minutes</p>
+        <button type="button" onclick="copyInvitation()">COPY INVITATION TOKEN</button>
+    {% endif %}
+
+    <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label for="lifetime_minutes">Invitation validity</label>
+        <select name="lifetime_minutes" id="lifetime_minutes" required>
+            <option value="5">5 minutes</option>
+            <option value="10" selected>10 minutes</option>
+            <option value="15">15 minutes</option>
+            <option value="30">30 minutes</option>
+        </select>
+        <button type="submit">CREATE ADMINISTRATOR INVITATION</button>
+    </form>
+
+    <p><a href="{{ url_for('dashboard') }}">Return to dashboard</a></p>
+</main>
+<script>
+function copyInvitation() {
+    const token = document.getElementById("invitation-token").value;
+    navigator.clipboard.writeText(token);
+}
+</script>
+</body>
+</html>

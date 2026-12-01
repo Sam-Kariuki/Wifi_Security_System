@@ -9,8 +9,13 @@ This defensive Wi-Fi/network security monitoring and digital-forensics prototype
 - Discover devices visible in the local ARP table and compare them with an authorized-device registry.
 - Flag unregistered devices for review, record security events, prevent duplicate events, and maintain device-observation history.
 - Provide a web dashboard, event-investigation views, and a forensic timeline.
+- Record manual and scheduled scan runs, including their source, status, timestamps, device counts, and failure details.
+- Display the latest 10 scan runs in the dashboard, with timestamps presented in East Africa Time (EAT).
 - Generate forensic reports using ReportLab.
 - Support cryptographic endpoint identity, administrator-controlled enrollment, and authentication.
+- Support administrator account lifecycle management, invitation-based registration, and administrative audit records.
+- Maintain cryptographic evidence-chain records for supported administrative actions and provide chain verification.
+- Provide MAC-address vendor analysis using an available IEEE OUI registry.
 
 Unknown devices are treated as potentially unauthorized, not automatically malicious.
 
@@ -35,15 +40,25 @@ Wifi_Security_System/
 |-- database/          # Database functionality
 |-- detection/         # Device authorization and detection
 |-- endpoint_agent/    # Endpoint client, keys, and provisioning
-|-- monitor/           # Network device discovery
+|-- monitor/           # Device discovery, MAC analysis, and scheduled scanning
 |-- reports/           # Forensic report generation
-|-- security/          # Identity, administration, and event logging
-|-- templates/         # Web interface
+|-- security/          # Identity, administration, evidence chain, time, and event logging
+|-- templates/         # Dashboard, device, investigation, and administrator interfaces
 |-- requirements.txt
 `-- README.md
 ```
 
-The local SQLite database, endpoint private keys, secrets, backups, and generated reports are sensitive/runtime files and should not be committed to the remote repository.
+The local SQLite database, endpoint private keys, secrets, backups, logs, and generated reports are sensitive/runtime files and should not be committed to the remote repository.
+
+### Scan history and scheduling
+
+Scan runs are stored in the SQLite `scan_runs` table. Manual scans initiated through the web application and scheduled scans record their source, start and finish times, outcome, and device count where applicable. Failed runs retain an error summary. The dashboard displays the 10 most recent runs. UTC timestamps are stored consistently and formatted for the interface in Africa/Nairobi time (EAT).
+
+`monitor/scheduled_scan.py` is a one-shot entry point intended for an external scheduler. It is not itself a continuously running scheduler; recurring execution must be configured separately by an authorized operator. Its operational log is written to `logs/scheduled_scan.log`.
+
+### Administration and evidence integrity
+
+Administrator management supports invitation-based registration and account activation/deactivation workflows. Administrative actions are recorded for accountability. The evidence-chain module provides cryptographic linking and verification for supported records. Chain verification supports integrity review; it does not independently prove that the original event description is factually correct.
 
 ## Requirements and Installation
 

@@ -72,6 +72,20 @@ Do not share account credentials or active session information.
 
 A device marked as potentially unauthorized is an item requiring review. This classification alone does not prove malicious activity.
 
+### 5.1 Recent scan history
+
+The dashboard's **Recent Scan History** section displays up to the 10 latest recorded scan runs. The history includes the run ID, source (manual or scheduled), status, start time, finish time, number of devices observed, and failure details where available.
+
+Scan timestamps are stored in UTC and displayed in East Africa Time (EAT). A successful scan can legitimately report zero devices. A failed scan is shown separately from a successful scan and does not report a successful device count.
+
+If no scan runs have been recorded, the dashboard displays an empty-history message. The table headings appear when scan records are available.
+
+### 5.2 Scheduled scanning
+
+The project includes `monitor/scheduled_scan.py` as a one-shot scheduled-scan entry point. An external scheduler can invoke this script when recurring scans are required. Each invocation records a scheduled scan run and writes operational messages to `logs/scheduled_scan.log`.
+
+The script does not install or activate a recurring schedule by itself. Configure an external scheduler only after reviewing the target environment, authorization, scan interval, and logging requirements.
+
 **Discovery limitation:** Device discovery relies on information available to the host, including its local ARP table. Devices may not appear if they are inactive, outside the visible network segment, or absent from the available discovery information.
 
 ## 6. Manage device records
@@ -137,6 +151,12 @@ MAC address, IP address, and hostname are supporting metadata; they are not cryp
 Open **Device Management Audit** to review recorded administrative and identity-management actions. Use the available search or filtering controls to narrow the records. Where provided, use the CSV or PDF export options to preserve an audit copy.
 
 Audit records support accountability and investigation. Keep exported records secure and avoid altering original evidence.
+
+### 9.1 Administrator accounts and invitations
+
+Where the administrator-management pages are enabled for your account, authorized administrators can review administrator accounts and manage supported account lifecycle actions. The registration workflow uses administrator invitations with controlled expiry and single-use validation.
+
+Only share an invitation with its intended recipient through an appropriate secure channel. Review account status and administrative audit records when investigating account-related activity. Deactivating an administrator account should be performed only by an authorized administrator and in accordance with the project's access-management procedures.
 
 ## 10. Evidence handling and good practice
 

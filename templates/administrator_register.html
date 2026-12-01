@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Administrator Registration</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; min-height: 100vh; display: flex;
+               justify-content: center; align-items: center;
+               background: #101827; color: white; font-family: Arial, sans-serif; }
+        main { width: 90%; max-width: 440px; padding: 32px;
+               background: #1e293b; border-radius: 12px; }
+        label { display: block; margin: 16px 0 7px; font-size: 14px; }
+        input, button { width: 100%; padding: 12px; border-radius: 6px;
+                        font-size: 15px; }
+        input { border: 1px solid #475569; background: #0f172a;
+                color: white; }
+        button { margin-top: 22px; border: 0; background: #2563eb;
+                 color: white; font-weight: bold; cursor: pointer; }
+        .message { padding: 10px; margin: 12px 0; border-radius: 5px;
+                   background: #7f1d1d; color: #fecaca; font-size: 14px; }
+        .hint { color: #94a3b8; font-size: 13px; }
+        a { color: #93c5fd; }
+    </style>
+</head>
+<body>
+<main>
+    <h2>Administrator Registration</h2>
+    <p class="hint">Registration requires a valid invitation from an active administrator.</p>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+            <div class="message">{{ message }}</div>
+        {% endfor %}
+    {% endwith %}
+
+    <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <label for="invitation_token">Invitation token</label>
+        <input type="text" id="invitation_token" name="invitation_token"
+               required autocomplete="off">
+
+        <label for="username">Username</label>
+        <input type="text" id="username" name="username"
+               minlength="3" maxlength="32" required
+               pattern="[A-Za-z0-9_.-]+"
+               autocomplete="username">
+
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password"
+               minlength="12" maxlength="1024" required
+               autocomplete="new-password">
+
+        <label for="confirm_password">Confirm password</label>
+        <input type="password" id="confirm_password" name="confirm_password"
+               minlength="12" maxlength="1024" required
+               autocomplete="new-password">
+
+        <button type="submit">CREATE ADMINISTRATOR ACCOUNT</button>
+    </form>
+
+    <p><a href="{{ url_for('login') }}">Return to sign in</a></p>
+</main>
+</body>
+</html>

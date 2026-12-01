@@ -1,5 +1,5 @@
 from database.database import get_connection
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 def log_security_event(
@@ -9,38 +9,62 @@ def log_security_event(
     severity,
     description
 ):
-    """
-    Record a security event in the database.
-    """
+    """Record a security event and its evidence-chain entry atomically."""
 
     connection = get_connection()
-    cursor = connection.cursor()
 
-    timestamp = datetime.now().isoformat(timespec="seconds")
+    try:
+        cursor = connection.cursor()
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    cursor.execute("""
-        INSERT INTO security_events (
+        cursor.execute("""
+            INSERT INTO security_events (
+                event_type,
+                ip_address,
+                mac_address,
+                timestamp,
+                severity,
+                description
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
             event_type,
             ip_address,
             mac_address,
             timestamp,
             severity,
             description
+        ))
+
+        event_id = cursor.lastrowid
+
+        from security.evidence_chain import append_chain_record
+
+        append_chain_record(
+            cursor,
+            "SECURITY_EVENT",
+            event_id,
+            {
+                "event_type": event_type,
+                "ip_address": ip_address,
+                "mac_address": mac_address,
+                "timestamp": timestamp,
+                "severity": severity,
+                "description": description,
+            },
+            timestamp,
         )
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (
-        event_type,
-        ip_address,
-        mac_address,
-        timestamp,
-        severity,
-        description
-    ))
 
-    connection.commit()
-    connection.close()
+        connection.commit()
+        print("Security event recorded successfully.")
 
-    print("Security event recorded successfully.")
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
 
 def security_event_exists(mac_address, event_type="Unauthorized Device"):
     """

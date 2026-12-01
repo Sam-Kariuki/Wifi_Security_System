@@ -7,7 +7,8 @@ import csv
 import hashlib
 import io
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from security.time_utils import EAT, format_eat, utc_timestamp
 from functools import wraps
 from pathlib import Path
 
@@ -26,6 +27,13 @@ from flask import (
 
 from werkzeug.security import check_password_hash
 
+from security.administrator_management import (
+    create_administrator_invitation,
+    register_administrator,
+    deactivate_administrator,
+    reactivate_administrator,
+)
+
 from database.database import (
     get_connection,
     reset_evaluation_data,
@@ -35,6 +43,11 @@ from database.database import (
     deactivate_device_authorization,
     get_device_archive_status,
     get_device_management_audit,
+    migrate_evidence_chain,
+    migrate_administrator_invitations,
+    migrate_scan_runs,
+    start_scan_run,
+    finish_scan_run,
 )
 
 from detection.device_detection import detect_devices
@@ -51,6 +64,10 @@ from security.device_identity import (
 
 
 app = Flask(__name__)
+
+# Centralized display timezone for application templates.
+app.config["DISPLAY_TIMEZONE"] = "Africa/Nairobi"
+app.jinja_env.filters["eat_datetime"] = format_eat
 
 # Load the persistent secret key from the protected file.
 SECRET_KEY_FILE = (
@@ -170,13 +187,23 @@ def login_required(view_function):
     @wraps(view_function)
     def wrapped_view(*args, **kwargs):
 
-        if not session.get("administrator_id"):
+        administrator_id = session.get("administrator_id")
+
+        if not administrator_id:
             return redirect(
                 url_for(
                     "login",
                     next=request.path
                 )
             )
+
+        if not is_active_administrator(administrator_id):
+            session.clear()
+            flash(
+                "Your administrator account is inactive. Please contact the system owner.",
+                "danger"
+            )
+            return redirect(url_for("login"))
 
         return view_function(*args, **kwargs)
 
@@ -298,6 +325,166 @@ def login():
 
     return render_template(
         "login.html",
+        csrf_token=generate_csrf_token
+    )
+
+
+
+
+@app.route("/administrator/invitations", methods=["GET", "POST"])
+@login_required
+def administrator_invitations():
+    """Allow active administrators to issue registration invitations."""
+
+    invitation = None
+
+    if request.method == "POST":
+        validate_csrf_token()
+
+        try:
+            lifetime = int(request.form.get("lifetime_minutes", "10"))
+
+            invitation = create_administrator_invitation(
+                session["administrator_id"],
+                lifetime_minutes=lifetime,
+                source_ip=request.remote_addr
+            )
+
+            flash(
+                "Administrator invitation created. "
+                "Copy the token now; it will not be displayed again.",
+                "success"
+            )
+
+        except (ValueError, TypeError) as error:
+            flash(str(error), "danger")
+
+    return render_template(
+        "administrator_invitations.html",
+        invitation=invitation,
+        csrf_token=generate_csrf_token
+    )
+
+
+@app.route("/administrator/accounts", methods=["GET"])
+@login_required
+def administrator_accounts():
+    """Display administrator accounts to authenticated administrators."""
+
+    connection = get_connection()
+
+    try:
+        accounts = connection.execute("""
+            SELECT id, username, created_at, is_active
+            FROM administrators
+            ORDER BY created_at ASC, id ASC
+        """).fetchall()
+    finally:
+        connection.close()
+
+    return render_template(
+        "administrator_accounts.html",
+        accounts=accounts,
+        current_administrator_id=session["administrator_id"],
+        csrf_token=generate_csrf_token
+    )
+
+
+@app.route(
+    "/administrator/accounts/<int:administrator_id>/deactivate",
+    methods=["POST"]
+)
+@login_required
+def administrator_account_deactivate(administrator_id):
+    """Deactivate another administrator with safeguards and auditing."""
+
+    validate_csrf_token()
+
+    try:
+        result = deactivate_administrator(
+            session["administrator_id"],
+            administrator_id,
+            source_ip=request.remote_addr
+        )
+
+        flash(
+            "Administrator account "
+            + result["username"]
+            + " was deactivated.",
+            "success"
+        )
+
+    except ValueError as error:
+        flash(str(error), "danger")
+
+    return redirect(url_for("administrator_accounts"))
+
+
+@app.route(
+    "/administrator/accounts/<int:administrator_id>/reactivate",
+    methods=["POST"]
+)
+@login_required
+def administrator_account_reactivate(administrator_id):
+    """Reactivate an inactive administrator with CSRF and audit controls."""
+
+    validate_csrf_token()
+
+    try:
+        result = reactivate_administrator(
+            session["administrator_id"],
+            administrator_id,
+            source_ip=request.remote_addr
+        )
+        flash(
+            "Administrator account " + result["username"] + " was reactivated.",
+            "success"
+        )
+    except ValueError as error:
+        flash(str(error), "danger")
+
+    return redirect(url_for("administrator_accounts"))
+
+
+@app.route("/administrator/register", methods=["GET", "POST"])
+def administrator_register():
+    """Register an administrator using a valid one-time invitation."""
+
+    if session.get("administrator_id"):
+        if is_active_administrator(session["administrator_id"]):
+            return redirect(url_for("dashboard"))
+        session.clear()
+
+    if request.method == "POST":
+        validate_csrf_token()
+
+        invitation_token = request.form.get("invitation_token", "").strip()
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
+
+        if password != confirm_password:
+            flash("The passwords do not match.", "danger")
+        else:
+            try:
+                registered = register_administrator(
+                    invitation_token,
+                    username,
+                    password,
+                    source_ip=request.remote_addr
+                )
+
+                flash(
+                    "Administrator account created. You can now sign in.",
+                    "success"
+                )
+                return redirect(url_for("login"))
+
+            except ValueError as error:
+                flash(str(error), "danger")
+
+    return render_template(
+        "administrator_register.html",
         csrf_token=generate_csrf_token
     )
 
@@ -572,7 +759,32 @@ def get_current_devices():
 
     connection.close()
 
-    return current_devices
+    # Enrich observations with offline MAC analysis.
+    # Existing tuple positions 0-4 remain unchanged.
+    from monitor.mac_analysis import analyze_mac_address
+
+    enriched_devices = []
+
+    for device in current_devices:
+        try:
+            analysis = analyze_mac_address(device[1])
+            enriched_devices.append(
+                tuple(device) + (
+                    analysis["vendor"],
+                    analysis["address_type"],
+                    analysis["mac_assessment"],
+                )
+            )
+        except (ValueError, KeyError):
+            enriched_devices.append(
+                tuple(device) + (
+                    "Unavailable",
+                    "Unclassified",
+                    "MAC analysis could not be completed.",
+                )
+            )
+
+    return enriched_devices
 
 # ============================================================
 # DASHBOARD STATISTICS
@@ -683,6 +895,115 @@ def get_dashboard_statistics():
         "classification_statistics": classification_statistics,
         "severity_statistics": severity_statistics
     }
+
+
+def get_dashboard_activity():
+    """Return EAT event trends for two seven-day periods and recent admin activity."""
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        today = datetime.now(EAT).date()
+
+        current_dates = [
+            today - timedelta(days=offset)
+            for offset in range(6, -1, -1)
+        ]
+
+        previous_dates = [
+            today - timedelta(days=offset)
+            for offset in range(13, 6, -1)
+        ]
+
+        current_counts = {day: 0 for day in current_dates}
+        previous_counts = {day: 0 for day in previous_dates}
+
+        cursor.execute("""
+            SELECT timestamp
+            FROM security_events
+            WHERE timestamp IS NOT NULL
+        """)
+
+        for (stored_timestamp,) in cursor.fetchall():
+            try:
+                parsed = datetime.fromisoformat(
+                    str(stored_timestamp).strip().replace("Z", "+00:00")
+                )
+
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=EAT)
+
+                event_date = parsed.astimezone(EAT).date()
+
+                if event_date in current_counts:
+                    current_counts[event_date] += 1
+                elif event_date in previous_counts:
+                    previous_counts[event_date] += 1
+
+            except (TypeError, ValueError, OverflowError):
+                continue
+
+        current_values = [
+            current_counts[day] for day in current_dates
+        ]
+
+        previous_values = [
+            previous_counts[day] for day in previous_dates
+        ]
+
+        current_total = sum(current_values)
+        previous_total = sum(previous_values)
+
+        if previous_total == 0:
+            percentage_change = 0.0 if current_total == 0 else None
+            comparison_status = (
+                "No change" if current_total == 0 else "New activity"
+            )
+        else:
+            percentage_change = round(
+                ((current_total - previous_total) / previous_total) * 100,
+                1
+            )
+
+            if current_total > previous_total:
+                comparison_status = "Increase"
+            elif current_total < previous_total:
+                comparison_status = "Decrease"
+            else:
+                comparison_status = "No change"
+
+        cursor.execute("""
+            SELECT
+                username,
+                action,
+                success,
+                timestamp,
+                source_ip
+            FROM authentication_audit
+            ORDER BY timestamp DESC, id DESC
+            LIMIT 8
+        """)
+
+        recent_admin_activity = cursor.fetchall()
+
+        return {
+            "event_trend_labels": [
+                day.strftime("%d %b") for day in current_dates
+            ],
+            "event_trend_values": current_values,
+            "previous_event_trend_values": previous_values,
+            "current_event_total": current_total,
+            "previous_event_total": previous_total,
+            "event_percentage_change": percentage_change,
+            "event_comparison_status": comparison_status,
+            "recent_admin_activity": recent_admin_activity,
+        }
+
+    finally:
+        connection.close()
+
+
 # ============================================================
 # DASHBOARD
 # ============================================================
@@ -713,6 +1034,8 @@ def dashboard():
 
     statistics = get_dashboard_statistics()
 
+    activity_data = get_dashboard_activity()
+
     # --------------------------------------------------------
     # Current device statistics
     # --------------------------------------------------------
@@ -737,9 +1060,34 @@ def dashboard():
     # Last scan
     # --------------------------------------------------------
 
+    # --------------------------------------------------------
+    # Recent network scan history
+    # --------------------------------------------------------
+
+    scan_history_connection = get_connection()
+
+    try:
+        scan_history = scan_history_connection.execute("""
+            SELECT
+                id,
+                source,
+                status,
+                started_at,
+                finished_at,
+                devices_observed,
+                error_message
+            FROM scan_runs
+            ORDER BY started_at DESC, id DESC
+            LIMIT 10
+        """).fetchall()
+
+    finally:
+        scan_history_connection.close()
+
     last_scan = get_last_observation_time()
 
     scan_count = request.args.get("scan_count")
+    scan_status = request.args.get("scan_status")
 
     # --------------------------------------------------------
     # Render dashboard
@@ -773,6 +1121,10 @@ def dashboard():
 
         scan_count=scan_count,
 
+        scan_status=scan_status,
+        scan_history=scan_history,
+
+
         # New event statistics
         total_security_events=statistics[
             "total_security_events"
@@ -793,7 +1145,16 @@ def dashboard():
         classification_statistics=statistics[
             "classification_statistics"
         ],
-        severity_statistics=statistics["severity_statistics"]
+        severity_statistics=statistics["severity_statistics"],
+
+        event_trend_labels=activity_data["event_trend_labels"],
+        event_trend_values=activity_data["event_trend_values"],
+        previous_event_trend_values=activity_data["previous_event_trend_values"],
+        current_event_total=activity_data["current_event_total"],
+        previous_event_total=activity_data["previous_event_total"],
+        event_percentage_change=activity_data["event_percentage_change"],
+        event_comparison_status=activity_data["event_comparison_status"],
+        recent_admin_activity=activity_data["recent_admin_activity"]
     )
 
 # ============================================================
@@ -806,42 +1167,74 @@ def scan_network():
 
     validate_csrf_token()
 
+    scan_run_id = None
+
     print()
     print("=" * 60)
     print("STARTING NETWORK SCAN")
     print("=" * 60)
 
     try:
+        scan_run_id = start_scan_run(
+            source="manual",
+            initiated_by=session["administrator_id"]
+        )
 
         detected_devices = detect_devices()
-
         device_count = len(detected_devices)
 
-        print()
+        finish_scan_run(
+            scan_run_id,
+            status="success",
+            devices_observed=device_count
+        )
 
         print(
             f"SCAN COMPLETED: "
             f"{device_count} device(s) detected."
         )
 
+        scan_status = "success"
+
     except Exception as error:
 
-        print()
+        app.logger.exception(
+            "Manual network scan failed."
+        )
 
-        print("NETWORK SCAN ERROR")
+        if scan_run_id is not None:
+            try:
+                finish_scan_run(
+                    scan_run_id,
+                    status="failed",
+                    error_message=(
+                        f"{type(error).__name__}: "
+                        "Manual scan execution failed."
+                    )
+                )
+            except Exception:
+                app.logger.exception(
+                    "Could not finalize failed manual scan history."
+                )
 
-        print(error)
+        scan_status = "failed"
+        device_count = None
 
-        device_count = 0
+        print("NETWORK SCAN FAILED.")
+        print("See application logs for technical details.")
 
     print("=" * 60)
     print()
 
+    redirect_arguments = {
+        "scan_status": scan_status
+    }
+
+    if scan_status == "success":
+        redirect_arguments["scan_count"] = device_count
+
     return redirect(
-        url_for(
-            "dashboard",
-            scan_count=device_count
-        )
+        url_for("dashboard", **redirect_arguments)
     )
 
 
@@ -1002,112 +1395,175 @@ def update_security_event(event_id):
     # --------------------------------------------------------
 
     connection = get_connection()
-    cursor = connection.cursor()
 
-    # --------------------------------------------------------
-    # Confirm event exists
-    # --------------------------------------------------------
+    try:
+        cursor = connection.cursor()
 
-    cursor.execute("""
-        SELECT
-            id,
+        # --------------------------------------------------------
+        # Confirm event exists
+        # --------------------------------------------------------
+
+        cursor.execute("""
+            SELECT
+                id,
+                investigated_at,
+                resolved_at,
+                status,
+                classification
+            FROM security_events
+            WHERE id = ?
+        """, (event_id,))
+
+        existing_event = cursor.fetchone()
+
+        if existing_event is None:
+
+
+            return "Security event not found.", 404
+
+        current_investigated_at = existing_event[1]
+        current_resolved_at = existing_event[2]
+        old_status = existing_event[3]
+        old_classification = existing_event[4]
+
+        # --------------------------------------------------------
+        # Current timestamp
+        # --------------------------------------------------------
+
+        current_time = utc_timestamp()
+
+        investigated_at = current_investigated_at
+        resolved_at = current_resolved_at
+
+        # --------------------------------------------------------
+        # Under Investigation
+        # --------------------------------------------------------
+
+        if status == "Under Investigation":
+
+            if not investigated_at:
+                investigated_at = current_time
+
+            resolved_at = None
+
+        # --------------------------------------------------------
+        # Resolved
+        # --------------------------------------------------------
+
+        elif status == "Resolved":
+
+            if not investigated_at:
+                investigated_at = current_time
+
+            if not resolved_at:
+                resolved_at = current_time
+
+        # --------------------------------------------------------
+        # Open
+        # --------------------------------------------------------
+
+        elif status == "Open":
+
+            resolved_at = None
+
+        # --------------------------------------------------------
+        # Update security event
+        # --------------------------------------------------------
+
+        cursor.execute("""
+            UPDATE security_events
+            SET
+                status = ?,
+                classification = ?,
+                investigation_notes = ?,
+                resolution_notes = ?,
+                investigated_at = ?,
+                resolved_at = ?
+            WHERE id = ?
+        """, (
+            status,
+            classification,
+            investigation_notes,
+            resolution_notes,
             investigated_at,
-            resolved_at
-        FROM security_events
-        WHERE id = ?
-    """, (event_id,))
+            resolved_at,
+            event_id
+        ))
 
-    existing_event = cursor.fetchone()
+        investigation_history_timestamp = utc_timestamp()
 
-    if existing_event is None:
+        cursor.execute("""
+            INSERT INTO security_event_investigation_history (
+                event_id,
+                administrator_id,
+                administrator_username,
+                old_status,
+                new_status,
+                old_classification,
+                new_classification,
+                investigation_notes,
+                resolution_notes,
+                timestamp
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            event_id,
+            session.get("administrator_id"),
+            session.get("administrator_username", "Unknown"),
+            old_status,
+            status,
+            old_classification,
+            classification,
+            investigation_notes,
+            resolution_notes,
+            investigation_history_timestamp,
+        ))
 
+        history_id = cursor.lastrowid
+
+        from security.evidence_chain import append_chain_record
+
+        append_chain_record(
+            cursor,
+            "SECURITY_EVENT_INVESTIGATION",
+            history_id,
+            {
+                "event_id": event_id,
+                "administrator_id": session.get("administrator_id"),
+                "administrator_username": session.get(
+                    "administrator_username", "Unknown"
+                ),
+                "old_status": old_status,
+                "new_status": status,
+                "old_classification": old_classification,
+                "new_classification": classification,
+                "investigation_notes": investigation_notes,
+                "resolution_notes": resolution_notes,
+            },
+            investigation_history_timestamp,
+        )
+
+        connection.commit()
         connection.close()
 
-        return "Security event not found.", 404
+        # --------------------------------------------------------
+        # Return to event page with success message
+        # --------------------------------------------------------
 
-    current_investigated_at = existing_event[1]
-    current_resolved_at = existing_event[2]
-
-    # --------------------------------------------------------
-    # Current timestamp
-    # --------------------------------------------------------
-
-    current_time = datetime.now().isoformat(
-        timespec="seconds"
-    )
-
-    investigated_at = current_investigated_at
-    resolved_at = current_resolved_at
-
-    # --------------------------------------------------------
-    # Under Investigation
-    # --------------------------------------------------------
-
-    if status == "Under Investigation":
-
-        if not investigated_at:
-            investigated_at = current_time
-
-        resolved_at = None
-
-    # --------------------------------------------------------
-    # Resolved
-    # --------------------------------------------------------
-
-    elif status == "Resolved":
-
-        if not investigated_at:
-            investigated_at = current_time
-
-        if not resolved_at:
-            resolved_at = current_time
-
-    # --------------------------------------------------------
-    # Open
-    # --------------------------------------------------------
-
-    elif status == "Open":
-
-        resolved_at = None
-
-    # --------------------------------------------------------
-    # Update security event
-    # --------------------------------------------------------
-
-    cursor.execute("""
-        UPDATE security_events
-        SET
-            status = ?,
-            classification = ?,
-            investigation_notes = ?,
-            resolution_notes = ?,
-            investigated_at = ?,
-            resolved_at = ?
-        WHERE id = ?
-    """, (
-        status,
-        classification,
-        investigation_notes,
-        resolution_notes,
-        investigated_at,
-        resolved_at,
-        event_id
-    ))
-
-    connection.commit()
-    connection.close()
-
-    # --------------------------------------------------------
-    # Return to event page with success message
-    # --------------------------------------------------------
-
-    return redirect(
-        url_for(
-            "event_investigation",
-            event_id=event_id,
-            updated="success"
+        return redirect(
+            url_for(
+                "event_investigation",
+                event_id=event_id,
+                updated="success"
+            )
         )
-    )
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
 
 
 # ============================================================
@@ -1265,11 +1721,14 @@ def export_device_management_audit():
         "Administrator ID",
         "Administrator Username",
         "Details",
-        "Timestamp (UTC)"
+        "Timestamp (EAT)"
     ])
 
     for record in records:
-        writer.writerow(record)
+        display_record = list(record)
+        if len(display_record) >= 8:
+            display_record[7] = format_eat(display_record[7])
+        writer.writerow(display_record)
 
     csv_bytes = csv_buffer.getvalue().encode("utf-8-sig")
     csv_hash = hashlib.sha256(csv_bytes).hexdigest()
@@ -1277,7 +1736,7 @@ def export_device_management_audit():
     manifest = (
         "DEVICE MANAGEMENT AUDIT EXPORT\n"
         "===============================\n"
-        f"Generated (UTC): {export_time}\n"
+        f"Generated (EAT): {format_eat(export_time)}\n"
         f"Search filter: {search_term or 'None'}\n"
         f"Action filter: {first_page['selected_action'] or 'None'}\n"
         f"Records exported: {len(records)}\n"
@@ -1579,6 +2038,54 @@ def get_pending_device_identities():
         connection.close()
 
 
+def get_device_identity_history():
+    """Return read-only identity, MAC identifier and authentication history."""
+
+    connection = get_connection()
+
+    try:
+        identities = connection.execute("""
+            SELECT
+                identity_id,
+                device_name,
+                key_fingerprint,
+                status,
+                created_at,
+                last_verified_at
+            FROM device_identities
+            ORDER BY created_at DESC
+        """).fetchall()
+
+        mac_identifiers = connection.execute("""
+            SELECT
+                identity_id,
+                identifier_value,
+                first_seen,
+                last_seen
+            FROM device_identifiers
+            WHERE identifier_type = 'MAC'
+            ORDER BY identity_id, first_seen ASC
+        """).fetchall()
+
+        authentication_history = connection.execute("""
+            SELECT
+                id,
+                identity_id,
+                ip_address,
+                mac_address,
+                hostname,
+                verified_at
+            FROM device_connection_history
+            ORDER BY verified_at DESC, id DESC
+            LIMIT 200
+        """).fetchall()
+
+        return identities, mac_identifiers, authentication_history
+
+    finally:
+        connection.close()
+
+
 @app.route(
     "/device-identities/enrollment",
     methods=["GET", "POST"]
@@ -1628,9 +2135,18 @@ def device_identity_enrollment():
 
     pending_identities = get_pending_device_identities()
 
+    (
+        registered_identities,
+        identity_mac_history,
+        authentication_history
+    ) = get_device_identity_history()
+
     response = app.make_response(render_template(
         "device_enrollment.html",
         pending_identities=pending_identities,
+        registered_identities=registered_identities,
+        identity_mac_history=identity_mac_history,
+        authentication_history=authentication_history,
         invitation=invitation
     ))
 
@@ -2003,6 +2519,10 @@ def api_device_authentication_verify():
 # ============================================================
 
 if __name__ == "__main__":
+
+    migrate_evidence_chain()
+    migrate_administrator_invitations()
+    migrate_scan_runs()
 
     print()
 

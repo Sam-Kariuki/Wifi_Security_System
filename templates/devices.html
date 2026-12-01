@@ -501,7 +501,7 @@
                         <th>Action</th>
                         <th>Administrator</th>
                         <th>Details</th>
-                        <th>Timestamp (UTC)</th>
+                        <th>Timestamp (EAT)</th>
                     </tr>
                 </thead>
 
@@ -512,7 +512,7 @@
                         <td>{{ entry[1] }}</td>
                         <td>{{ entry[2] }}</td>
                         <td>{{ entry[3] or '' }}</td>
-                        <td>{{ entry[4] }}</td>
+                        <td>{{ entry[4]|eat_datetime }}</td>
                     </tr>
                     {% endfor %}
                 </tbody>

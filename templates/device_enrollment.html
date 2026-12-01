@@ -169,7 +169,7 @@
                 <strong>Important:</strong>
                 This invitation token is displayed in this response only.
                 Share it securely with the intended endpoint administrator.
-                It expires at {{ invitation.expires_at }} and can be used once.
+                It expires at {{ invitation.expires_at|eat_datetime }} and can be used once.
                 Do not include it in screenshots, reports, URLs, or public messages.
             </div>
 
@@ -178,7 +178,7 @@
                       autocomplete="off"
                       spellcheck="false">{{ invitation.token }}</textarea>
             <p class="muted">
-                Created: {{ invitation.created_at }}
+                Created: {{ invitation.created_at|eat_datetime }}
                 · Lifetime: {{ invitation.lifetime_minutes }} minutes
             </p>
         {% endif %}
@@ -230,6 +230,117 @@
             </div>
         {% else %}
             <p class="muted">There are currently no pending device identities.</p>
+        {% endif %}
+    </section>
+
+    <section class="section">
+        <h2>Registered Cryptographic Device Identities</h2>
+        <p>
+            This registry displays stable cryptographic identities independently
+            of the MAC addresses reported by endpoints.
+        </p>
+
+        {% if registered_identities %}
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Identity ID</th>
+                            <th>Device Name</th>
+                            <th>Fingerprint</th>
+                            <th>Status</th>
+                            <th>Registered</th>
+                            <th>Last Verified</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for identity in registered_identities %}
+                            <tr>
+                                <td><code>{{ identity[0] }}</code></td>
+                                <td>{{ identity[1] }}</td>
+                                <td><code>{{ identity[2] }}</code></td>
+                                <td><span class="status">{{ identity[3] }}</span></td>
+                                <td>{{ identity[4] }}</td>
+                                <td>{{ identity[5] or "Never" }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <p class="muted">No cryptographic device identities are registered.</p>
+        {% endif %}
+    </section>
+
+    <section class="section">
+        <h2>Associated MAC Address History</h2>
+        <p>
+            MAC addresses are supporting endpoint metadata. A changed address
+            does not, by itself, establish spoofing or unauthorized activity.
+        </p>
+
+        {% if identity_mac_history %}
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Identity ID</th>
+                            <th>Recorded MAC Address</th>
+                            <th>First Seen</th>
+                            <th>Last Seen</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for item in identity_mac_history %}
+                            <tr>
+                                <td><code>{{ item[0] }}</code></td>
+                                <td><code>{{ item[1] }}</code></td>
+                                <td>{{ item[2] }}</td>
+                                <td>{{ item[3] }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <p class="muted">No MAC identifiers have been recorded through authentication.</p>
+        {% endif %}
+    </section>
+
+    <section class="section">
+        <h2>Recent Successful Authentication History</h2>
+        <p>
+            Showing up to the latest 200 successful cryptographic
+            authentications.
+        </p>
+
+        {% if authentication_history %}
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Identity ID</th>
+                            <th>IP Address</th>
+                            <th>Reported MAC</th>
+                            <th>Hostname</th>
+                            <th>Verified At</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for record in authentication_history %}
+                            <tr>
+                                <td><code>{{ record[1] }}</code></td>
+                                <td>{{ record[2] or "Not recorded" }}</td>
+                                <td><code>{{ record[3] or "Not recorded" }}</code></td>
+                                <td>{{ record[4] or "Not recorded" }}</td>
+                                <td>{{ record[5] }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <p class="muted">No successful authentications have been recorded.</p>
         {% endif %}
     </section>
 

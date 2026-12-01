@@ -14,6 +14,7 @@ from reportlab.platypus import (
 
 from pathlib import Path
 from datetime import datetime
+from security.time_utils import format_eat, utc_now
 
 
 # ============================================================
@@ -110,7 +111,7 @@ def generate_forensic_report(
     # File name
     # --------------------------------------------------------
 
-    timestamp = datetime.now().strftime(
+    timestamp = utc_now().strftime(
         "%Y%m%d_%H%M%S"
     )
 
@@ -226,12 +227,10 @@ def generate_forensic_report(
 
 
     report_information = [
-        ["Report Generated", datetime.now().isoformat(
-            timespec="seconds"
-        )],
+        ["Report Generated (EAT)", format_eat(utc_now())],
         ["Event ID", str(event_id)],
         ["Event Type", str(event_type)],
-        ["Detection Time", str(detection_timestamp)],
+        ["Detection Time (EAT)", format_eat(detection_timestamp)],
         ["Severity", str(severity)],
         ["Status", str(status)],
         ["Classification", str(classification)]
@@ -328,8 +327,8 @@ def generate_forensic_report(
         ["MAC Address", str(device_mac)],
         ["Hostname", str(hostname or "N/A")],
         ["Current Status", str(device_status)],
-        ["First Seen", str(first_seen)],
-        ["Last Seen", str(last_seen)]
+        ["First Seen (EAT)", format_eat(first_seen)],
+        ["Last Seen (EAT)", format_eat(last_seen)]
     ]
 
 
@@ -416,8 +415,8 @@ def generate_forensic_report(
 
     investigation_information = [
         [
-            "Investigation Started",
-            str(investigated_at or "Not recorded")
+            "Investigation Started (EAT)",
+            format_eat(investigated_at) if investigated_at else "Not recorded"
         ],
         [
             "Classification",
@@ -505,7 +504,7 @@ def generate_forensic_report(
                 "IP Address",
                 "MAC Address",
                 "Hostname",
-                "Observed At"
+                "Observed At (EAT)"
             ]
         ]
 
@@ -517,7 +516,7 @@ def generate_forensic_report(
                 str(observation[1]),
                 str(observation[2]),
                 str(observation[3] or "N/A"),
-                str(observation[4])
+                format_eat(observation[4])
             ])
 
 
@@ -608,8 +607,8 @@ def generate_forensic_report(
             str(status)
         ],
         [
-            "Resolved At",
-            str(resolved_at or "Not resolved")
+            "Resolved At (EAT)",
+            format_eat(resolved_at) if resolved_at else "Not resolved"
         ]
     ]
 
@@ -887,7 +886,7 @@ def generate_device_management_audit_pdf(
 
     metadata = [
         ["Report Reference", report_reference],
-        ["Generated (UTC)", generated_at],
+        ["Generated (EAT)", format_eat(generated_at)],
         ["Search Filter", search_term or "None"],
         ["Action Filter", selected_action or "All actions"],
         ["Total Records", str(len(records))]
@@ -972,7 +971,7 @@ def generate_device_management_audit_pdf(
         "Admin ID",
         "Administrator",
         "Details / Justification",
-        "Timestamp (UTC)"
+        "Timestamp (EAT)"
     ]
 
     detail_data = [[
@@ -981,12 +980,16 @@ def generate_device_management_audit_pdf(
     ]]
 
     for record in records:
+        display_record = list(record)
+        if len(display_record) >= 8:
+            display_record[7] = format_eat(display_record[7])
+
         detail_data.append([
             Paragraph(
                 escape(str(value if value is not None else "N/A")),
                 cell_style
             )
-            for value in record
+            for value in display_record
         ])
 
     if not records:
@@ -1033,7 +1036,7 @@ def generate_device_management_audit_pdf(
         "serialization of the audit records included in this report. "
         "It can be used to compare the same audit-record snapshot "
         "against a separately preserved copy. "
-        "It does not independently establish the authenticity, "
+        "Displayed timestamps are converted to EAT. The evidence hash ""uses the original UTC records. ""It does not independently establish the authenticity, "
         "completeness or origin of the source database records."
     )
 

@@ -6,7 +6,7 @@
 
 **Project Area:** Cybersecurity and Digital Forensics
 
-**Test Date:** 30 November 2026
+**Test Date:** 1 December 2026
 
 **Test Environment:** Kali Linux, Python 3.14.8, and a dedicated Python virtual environment.
 
@@ -55,6 +55,10 @@ The tests examined whether the application correctly handled valid and invalid e
 | 8 | Replay protection | Reused authentication request is rejected | Replayed request rejected with HTTP 401 | PASS |
 | 9 | Endpoint lifecycle | Suspension, reactivation, and revocation are enforced | All tested status transitions behaved as expected | PASS |
 | 10 | Audit and database integrity | Security activity is recorded and database remains consistent | Audit records, SQLite integrity, and foreign-key checks passed | PASS |
+| 11 | Scan-run schema migration | Scan history schema can be created or upgraded safely and repeatedly | Controlled migration and repeatability checks completed; SQLite integrity remained valid | PASS |
+| 12 | Manual scan-run lifecycle | Authenticated, CSRF-protected manual scans record success and failure outcomes | Route checks rejected unauthenticated and missing-CSRF requests; mocked success (including zero devices) and failure paths recorded the expected outcomes | PASS |
+| 13 | Scheduled scan-run lifecycle | One-shot scheduled scan records its source, outcome, count, and failure details | Controlled mocked success and failure checks confirmed scan-run finalization and logging | PASS |
+| 14 | Dashboard scan history | Recent scan runs are presented with source, status, EAT timestamps, counts, and failure summaries | Dashboard rendering and empty-history state were checked; table column headings appear when scan records are present | PASS |
 
 ## 5. Detailed Security Test Results
 
@@ -135,6 +139,57 @@ The enrollment security test verified:
 
 Only the valid test endpoint was enrolled.
 
+### 5.5 Administrator Account Lifecycle Security
+
+Administrator account management was tested using isolated temporary databases.
+
+The tests verified:
+
+- Deactivation of an administrator account.
+- Reactivation of an inactive administrator account.
+- Rejection of duplicate reactivation requests.
+- Prevention of self-reactivation.
+- Preservation of the expected account statuses.
+- Creation of authentication audit records for account lifecycle actions.
+- Inclusion of the corresponding audit records in the evidence chain.
+- Successful verification of evidence-chain integrity.
+
+The Flask route tests additionally verified:
+
+- Unauthenticated requests are redirected to login.
+- Invalid CSRF tokens are rejected.
+- A valid reactivation request is accepted.
+- The target account becomes active.
+- A successful reactivation audit record is created.
+- Duplicate requests do not create additional audit records.
+
+The administrator accounts page was also rendered using a temporary database. The test confirmed the correct reactivation route, POST method, CSRF field, button visibility, prevention of self-reactivation controls, and EAT-formatted account creation time.
+
+**Result: PASS**
+
+All tests used synthetic administrator records and temporary databases. The live administrator database was not modified.
+
+### 5.6 Timestamp and Forensic Report Validation
+
+Timestamp handling was tested to ensure consistent UTC storage and East Africa Time (EAT) presentation.
+
+The tests verified:
+
+- Conversion of UTC timestamps to Africa/Nairobi time.
+- Correct handling of timezone-aware timestamps.
+- Consistent interpretation of legacy naive timestamps as EAT.
+- Rejection of naive values by the UTC timestamp-generation utility.
+- Use of the centralized EAT formatting filter in application templates.
+- EAT timestamp presentation in individual forensic PDF reports.
+- EAT timestamp presentation in device-management audit PDF reports.
+- Preservation of original UTC records when calculating the audit evidence hash.
+
+Synthetic timestamps were used to verify the displayed values. The audit PDF test confirmed that the displayed timestamp was converted to EAT while the evidence hash continued to match the original UTC record.
+
+**Result: PASS**
+
+The tests did not require modification of existing database evidence records.
+
 ## 6. Overall Results
 
 All recorded validation tests completed successfully.
@@ -151,6 +206,17 @@ All recorded validation tests completed successfully.
 | Replay protection | PASS |
 | Identity lifecycle management | PASS |
 | Audit and database integrity | PASS |
+| Administrator account lifecycle | PASS |
+| Administrator route and CSRF validation | PASS |
+| Administrator page rendering | PASS |
+| Evidence-chain verification for administrator actions | PASS |
+| UTC-to-EAT timestamp conversion | PASS |
+| Forensic PDF timestamp validation | PASS |
+| Audit PDF timestamp and evidence-hash validation | PASS |
+| Scan-run migration and schema validation | PASS |
+| Manual scan-run success, zero-device, and failure handling | PASS |
+| Scheduled scan-run controlled success and failure handling | PASS |
+| Dashboard scan-history and empty-state rendering | PASS |
 
 ## 7. Limitations
 
@@ -167,7 +233,7 @@ The system has the following limitations:
 
 The testing activities demonstrate that the implemented system performs its principal endpoint identity management and security monitoring functions under the tested conditions.
 
-The HTTPS, enrollment, authentication, replay protection, identity lifecycle, audit logging, and database integrity tests produced the expected results.
+The HTTPS, enrollment, authentication, replay protection, identity lifecycle, audit logging, database integrity, and controlled scan-history lifecycle tests produced the expected results. Manual and scheduled scan-run outcomes were checked using controlled test paths; this does not represent a live network scan or an activated recurring scheduler.
 
 The project therefore meets the tested functional and security objectives of the research prototype. Further testing in additional network environments and production-level security hardening would be necessary before operational deployment.
 

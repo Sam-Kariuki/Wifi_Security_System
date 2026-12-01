@@ -1,6 +1,7 @@
+import os
 import sqlite3
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 
 # ============================================================
 # ADMINISTRATOR AUTHENTICATION DATABASE
@@ -72,7 +73,7 @@ def create_authentication_tables():
 
 BASE_DIR = Path(__file__).resolve().parent
 
-DATABASE_FILE = BASE_DIR / "wifi_security.db"
+DATABASE_FILE = Path(os.environ.get("WIFI_SECURITY_DB", str(BASE_DIR / "wifi_security.db"))).expanduser().resolve()
 
 
 # ============================================================
@@ -404,98 +405,123 @@ def save_device(ip_address, mac_address, hostname=None):
     """
 
     connection = get_connection()
-    cursor = connection.cursor()
 
-    current_time = datetime.now().isoformat(
-        timespec="seconds"
-    )
+    try:
+        cursor = connection.cursor()
 
-
-    # Normalize MAC address
-    mac_address = mac_address.upper().strip()
+        current_time = datetime.now(timezone.utc).isoformat(
+            timespec="seconds"
+        )
 
 
-    # --------------------------------------------------------
-    # Check whether device already exists
-    # --------------------------------------------------------
-
-    cursor.execute(
-        "SELECT id FROM devices WHERE mac_address = ?",
-        (mac_address,)
-    )
-
-    existing_device = cursor.fetchone()
+        # Normalize MAC address
+        mac_address = mac_address.upper().strip()
 
 
-    if existing_device:
+        # --------------------------------------------------------
+        # Check whether device already exists
+        # --------------------------------------------------------
 
-        # Update existing device
-        cursor.execute("""
-            UPDATE devices
-            SET ip_address = ?,
-                hostname = ?,
-                last_seen = ?
-            WHERE mac_address = ?
-        """, (
-            ip_address,
-            hostname,
-            current_time,
-            mac_address
-        ))
+        cursor.execute(
+            "SELECT id FROM devices WHERE mac_address = ?",
+            (mac_address,)
+        )
 
-        action = "updated"
+        existing_device = cursor.fetchone()
 
 
-    else:
+        if existing_device:
 
-        # Insert new device
-        cursor.execute("""
-            INSERT INTO devices (
+            # Update existing device
+            cursor.execute("""
+                UPDATE devices
+                SET ip_address = ?,
+                    hostname = ?,
+                    last_seen = ?
+                WHERE mac_address = ?
+            """, (
+                ip_address,
+                hostname,
+                current_time,
+                mac_address
+            ))
+
+            action = "updated"
+
+
+        else:
+
+            # Insert new device
+            cursor.execute("""
+                INSERT INTO devices (
+                    ip_address,
+                    mac_address,
+                    hostname,
+                    status,
+                    first_seen,
+                    last_seen
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
                 ip_address,
                 mac_address,
                 hostname,
-                status,
-                first_seen,
-                last_seen
+                "Unknown",
+                current_time,
+                current_time
+            ))
+
+            action = "added"
+
+
+        # --------------------------------------------------------
+        # Record device observation
+        # --------------------------------------------------------
+
+        cursor.execute("""
+            INSERT INTO device_observations (
+                ip_address,
+                mac_address,
+                hostname,
+                observed_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?)
         """, (
             ip_address,
             mac_address,
             hostname,
-            "Unknown",
-            current_time,
             current_time
         ))
 
-        action = "added"
+        observation_id = cursor.lastrowid
 
+        from security.evidence_chain import append_chain_record
 
-    # --------------------------------------------------------
-    # Record device observation
-    # --------------------------------------------------------
-
-    cursor.execute("""
-        INSERT INTO device_observations (
-            ip_address,
-            mac_address,
-            hostname,
-            observed_at
+        append_chain_record(
+            cursor,
+            "DEVICE_OBSERVATION",
+            observation_id,
+            {
+                "ip_address": ip_address,
+                "mac_address": mac_address,
+                "hostname": hostname,
+                "observed_at": current_time,
+            },
+            current_time,
         )
-        VALUES (?, ?, ?, ?)
-    """, (
-        ip_address,
-        mac_address,
-        hostname,
-        current_time
-    ))
+
+        connection.commit()
+
+        return action
 
 
-    connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
 
-    connection.close()
+    finally:
+        connection.close()
 
-    return action
 
 # ============================================================
 # DEVICE MANAGEMENT HELPERS
@@ -547,6 +573,22 @@ def _record_device_management_action(
         timestamp
     ))
 
+    from security.evidence_chain import append_chain_record
+
+    append_chain_record(
+        cursor,
+        "DEVICE_MANAGEMENT",
+        cursor.lastrowid,
+        {
+            "device_id": device_id,
+            "mac_address": mac_address,
+            "action": action,
+            "administrator_id": administrator_id,
+            "administrator_username": administrator_username,
+            "details": details,
+        },
+        timestamp,
+    )
 
 
 def get_device_management_audit(
@@ -1410,6 +1452,341 @@ def migrate_device_enrollment_invitations():
             "Device enrollment invitation migration "
             "completed successfully."
         )
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def migrate_evidence_chain():
+    """Create the forensic evidence hash-chain table if required."""
+    from security.evidence_chain import ensure_chain_table
+
+    connection = get_connection()
+    try:
+        cursor = connection.cursor()
+        ensure_chain_table(cursor)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS security_event_investigation_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL,
+                administrator_id INTEGER,
+                administrator_username TEXT NOT NULL,
+                old_status TEXT,
+                new_status TEXT NOT NULL,
+                old_classification TEXT,
+                new_classification TEXT NOT NULL,
+                investigation_notes TEXT,
+                resolution_notes TEXT,
+                timestamp TEXT NOT NULL,
+                FOREIGN KEY (event_id)
+                    REFERENCES security_events(id)
+                    ON DELETE RESTRICT
+            )
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_investigation_history_event
+            ON security_event_investigation_history(event_id, id)
+        """)
+
+        connection.commit()
+        print("Forensic evidence hash-chain migration completed.")
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+# ============================================================
+# ADMINISTRATOR INVITATION DATABASE MIGRATION
+# ============================================================
+
+def migrate_administrator_invitations():
+    """
+    Create single-use, expiring administrator invitations.
+
+    Only SHA-256 token hashes are stored.
+    Existing administrator accounts and audit records are preserved.
+    Safe to execute repeatedly.
+    """
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    statements = [
+        """
+        CREATE TABLE IF NOT EXISTS administrator_invitations (
+            token_hash TEXT PRIMARY KEY
+                CHECK (length(token_hash) = 64),
+
+            created_by INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            consumed_at TEXT,
+            consumed_by INTEGER UNIQUE,
+
+            FOREIGN KEY (created_by)
+                REFERENCES administrators(id)
+                ON DELETE RESTRICT,
+
+            FOREIGN KEY (consumed_by)
+                REFERENCES administrators(id)
+                ON DELETE RESTRICT,
+
+            CHECK (expires_at > created_at),
+
+            CHECK (
+                (consumed_at IS NULL AND consumed_by IS NULL)
+                OR
+                (consumed_at IS NOT NULL AND consumed_by IS NOT NULL)
+            )
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_administrator_invitations_expiry
+        ON administrator_invitations(expires_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS
+        idx_administrator_invitations_creator
+        ON administrator_invitations(created_by, created_at)
+        """
+    ]
+
+    try:
+        cursor.execute("BEGIN IMMEDIATE")
+
+        for statement in statements:
+            cursor.execute(statement)
+
+        connection.commit()
+        print("Administrator invitation migration completed successfully.")
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+
+# ============================================================
+# NETWORK SCAN HISTORY
+# ============================================================
+
+def migrate_scan_runs():
+    """
+    Create persistent network scan history.
+
+    Existing project records are preserved.
+    Safe to execute repeatedly.
+    """
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS scan_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                source TEXT NOT NULL
+                    CHECK (source IN ('manual', 'scheduled')),
+
+                status TEXT NOT NULL
+                    CHECK (
+                        status IN ('running', 'success', 'failed')
+                    ),
+
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+
+                devices_observed INTEGER
+                    CHECK (
+                        devices_observed IS NULL
+                        OR devices_observed >= 0
+                    ),
+
+                error_message TEXT,
+
+                initiated_by INTEGER,
+
+                FOREIGN KEY (initiated_by)
+                    REFERENCES administrators(id)
+                    ON DELETE RESTRICT,
+
+                CHECK (
+                    (status = 'running'
+                        AND finished_at IS NULL
+                        AND devices_observed IS NULL)
+                    OR
+                    (status = 'success'
+                        AND finished_at IS NOT NULL
+                        AND devices_observed IS NOT NULL
+                        AND error_message IS NULL)
+                    OR
+                    (status = 'failed'
+                        AND finished_at IS NOT NULL
+                        AND devices_observed IS NULL)
+                )
+            )
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_scan_runs_started_at
+            ON scan_runs(started_at)
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_scan_runs_status
+            ON scan_runs(status, started_at)
+        """)
+
+        connection.commit()
+
+        print("Scan history migration completed successfully.")
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def start_scan_run(source, initiated_by=None):
+    """
+    Record the beginning of a manual or scheduled scan.
+    Returns the new scan-run ID.
+    """
+
+    if source not in ("manual", "scheduled"):
+        raise ValueError("Invalid scan source.")
+
+    if initiated_by is not None:
+        if (
+            not isinstance(initiated_by, int)
+            or isinstance(initiated_by, bool)
+            or initiated_by <= 0
+        ):
+            raise ValueError("Invalid administrator ID.")
+
+    started_at = datetime.now(timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            INSERT INTO scan_runs (
+                source,
+                status,
+                started_at,
+                initiated_by
+            )
+            VALUES (?, 'running', ?, ?)
+        """, (
+            source,
+            started_at,
+            initiated_by
+        ))
+
+        connection.commit()
+
+        return cursor.lastrowid
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def finish_scan_run(
+    scan_run_id,
+    status,
+    devices_observed=None,
+    error_message=None
+):
+    """
+    Complete a running scan without confusing failures
+    with successful scans that found zero devices.
+    """
+
+    if status not in ("success", "failed"):
+        raise ValueError("Invalid final scan status.")
+
+    if status == "success":
+        if (
+            not isinstance(devices_observed, int)
+            or isinstance(devices_observed, bool)
+            or devices_observed < 0
+        ):
+            raise ValueError(
+                "A successful scan requires a non-negative device count."
+            )
+
+        error_message = None
+
+    else:
+        if devices_observed is not None:
+            raise ValueError(
+                "A failed scan cannot have a device count."
+            )
+
+        if error_message is not None:
+            error_message = str(error_message)[:1000]
+
+    finished_at = datetime.now(timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            UPDATE scan_runs
+            SET
+                status = ?,
+                finished_at = ?,
+                devices_observed = ?,
+                error_message = ?
+            WHERE id = ?
+              AND status = 'running'
+        """, (
+            status,
+            finished_at,
+            devices_observed,
+            error_message,
+            scan_run_id
+        ))
+
+        if cursor.rowcount != 1:
+            raise ValueError(
+                "Scan run does not exist or is already completed."
+            )
+
+        connection.commit()
+
+        return True
 
     except Exception:
         connection.rollback()

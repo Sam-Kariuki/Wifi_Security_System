@@ -65,8 +65,9 @@ Keep the terminal open while demonstrating the application. Open the local addre
 
 - Sign in using the prepared administrator account.
 - Point out the dashboard's main monitoring information and navigation.
-- Identify the network scan, forensic timeline, device identity enrollment, and device management areas.
+- Identify the network scan, recent scan history, forensic timeline, device identity enrollment, and device management areas.
 - Explain that the dashboard provides an overview and links to the main workflows.
+- Point out that recent scan history records the scan source, status, timestamps, and device count.
 
 ### Step 4: Demonstrate device discovery
 
@@ -78,7 +79,17 @@ Keep the terminal open while demonstrating the application. Open the local addre
 
 Discovery depends on information available to the host and may not find every device on a network.
 
-### Step 5: Demonstrate device management
+### Step 5: Present recent scan history
+
+- Return to the dashboard and locate the Recent Scan History table.
+- Explain the distinction between manual and scheduled scan sources and the success or failure status.
+- Point out that timestamps are displayed in East Africa Time (EAT), while timestamps are stored consistently in UTC.
+- Explain that a successful scan can legitimately report zero observed devices and that failed runs retain an error summary.
+- If no scan history is available in the prepared environment, explain the table and use prepared test records rather than triggering an unplanned live scan.
+
+The scheduled scanner is a one-shot entry point intended to be invoked by an external scheduler; do not describe it as an already-running recurring service.
+
+### Step 6: Demonstrate device management
 
 - Open the device management page.
 - Show the device records and their authorization and archive status.
@@ -88,7 +99,7 @@ Discovery depends on information available to the host and may not find every de
 
 Avoid changing real devices during the presentation unless the action has been explicitly approved.
 
-### Step 6: Demonstrate security event investigation
+### Step 7: Demonstrate security event investigation
 
 - Open a prepared security event from the dashboard or event list.
 - Show its recorded details and related device information.
@@ -98,14 +109,14 @@ Avoid changing real devices during the presentation unless the action has been e
 
 Use a prepared test event rather than creating unnecessary alerts on a live network.
 
-### Step 7: Present the forensic timeline and report
+### Step 8: Present the forensic timeline and report
 
 - Open the forensic timeline and explain how observations and events are arranged chronologically.
 - Return to a prepared event and open its available forensic report.
 - Describe how the recorded information can support review and documentation.
 - Explain that a report is based on the records available to the application and should not be treated as independent proof of an attack.
 
-### Step 8: Demonstrate cryptographic endpoint identity
+### Step 9: Demonstrate cryptographic endpoint identity
 
 If this workflow is configured for the demonstration:
 
@@ -120,14 +131,16 @@ If this workflow is configured for the demonstration:
 
 Do not reveal invitation tokens, private keys, passwords, or sensitive enrollment data. Do not generate or disclose credentials for the presentation recording.
 
-### Step 9: Present audit records
+### Step 10: Present audit records
 
 - Open the device management audit page.
 - Show how administrative actions are recorded.
 - If suitable demonstration records exist, show the available search or filtering and CSV/PDF export controls.
 - Explain why audit records support accountability and forensic review.
+- If configured, show the administrator account and invitation management pages, explaining registration, activation, deactivation, and invitation expiry at a high level.
+- Explain that supported administrative actions can be linked in the evidence chain and that verification checks record integrity, not the factual truth of an event description.
 
-### Step 10: Conclude with limitations
+### Step 11: Conclude with limitations
 
 Summarize the prototype's contribution:
 
@@ -135,6 +148,9 @@ Summarize the prototype's contribution:
 - It records device authorization classifications and security events.
 - It provides event investigation, a chronological timeline, and report generation.
 - It supports cryptographic endpoint identity enrollment and authentication.
+- It records manual and externally scheduled scan runs and presents recent scan history in EAT.
+- It supports administrator account and invitation workflows, administrative audit records, and evidence-chain integrity checks for supported actions.
+- It includes MAC-address vendor analysis when an IEEE OUI registry is available; vendor information is indicative and not proof of device identity.
 
 State the main limitations clearly:
 
@@ -152,7 +168,9 @@ Use the following points to keep the presentation clear:
 3. **Detection:** Devices that are not authorized in the application are flagged for administrator review, not automatically labelled as attackers.
 4. **Investigation:** Security events, device records, timelines, reports, and audit entries support structured review.
 5. **Identity assurance:** Cryptographic endpoint identity adds a public-key-based authentication workflow beyond MAC-address classification.
-6. **Limitations:** The prototype monitors and records; it does not enforce wireless network access.
+6. **Scan history:** Manual and externally scheduled scan runs retain their source, outcome, timestamps, and observed-device count; the dashboard displays recent runs in EAT.
+7. **Administration and evidence:** Administrator lifecycle controls and evidence-chain verification support accountability and integrity review.
+8. **Limitations:** The prototype monitors and records; it does not enforce wireless network access, and its scheduled scanner requires an external scheduler.
 
 ## 5. Demonstration precautions
 

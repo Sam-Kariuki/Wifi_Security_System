@@ -43,6 +43,9 @@ def _timestamp(value=None):
 
 def _audit(cursor, identity_id, action, actor_type,
            actor_id=None, details=None):
+    timestamp = _timestamp()
+    details_json = json.dumps(details or {}, sort_keys=True)
+
     cursor.execute("""
         INSERT INTO device_identity_audit (
             identity_id, action, actor_type,
@@ -53,9 +56,25 @@ def _audit(cursor, identity_id, action, actor_type,
         action,
         actor_type,
         actor_id,
-        json.dumps(details or {}, sort_keys=True),
-        _timestamp()
+        details_json,
+        timestamp
     ))
+
+    from security.evidence_chain import append_chain_record
+
+    append_chain_record(
+        cursor,
+        "DEVICE_IDENTITY",
+        cursor.lastrowid,
+        {
+            "identity_id": identity_id,
+            "action": action,
+            "actor_type": actor_type,
+            "actor_id": actor_id,
+            "details": details or {},
+        },
+        timestamp,
+    )
 
 
 def _signed_message(identity_id, challenge_id, challenge):

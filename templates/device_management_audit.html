@@ -296,7 +296,7 @@
                         <th>Administrator ID</th>
                         <th>Administrator Username</th>
                         <th>Details / Justification</th>
-                        <th>Timestamp (UTC)</th>
+                        <th>Timestamp (EAT)</th>
                     </tr>
                 </thead>
 
@@ -310,7 +310,7 @@
                         <td>{{ entry[4] if entry[4] is not none else '—' }}</td>
                         <td>{{ entry[5] }}</td>
                         <td class="details">{{ entry[6] or '—' }}</td>
-                        <td>{{ entry[7] }}</td>
+                        <td>{{ entry[7]|eat_datetime }}</td>
                     </tr>
                     {% endfor %}
                 </tbody>

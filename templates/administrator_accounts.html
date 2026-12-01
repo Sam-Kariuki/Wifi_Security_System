@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Administrator Accounts</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 30px 15px;
+            background: #f1f5f9;
+            color: #1e293b;
+            font-family: Arial, sans-serif;
+        }
+        main {
+            max-width: 950px;
+            margin: 25px auto;
+            padding: 25px;
+            background: white;
+            border-radius: 10px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 20px;
+        }
+        th, td {
+            padding: 12px;
+            border-bottom: 1px solid #e2e8f0;
+            text-align: left;
+        }
+        th { background: #f8fafc; }
+        .status-active { color: #15803d; font-weight: bold; }
+        .status-inactive { color: #b91c1c; font-weight: bold; }
+        button {
+            padding: 9px 13px;
+            border: 0;
+            border-radius: 5px;
+            background: #b91c1c;
+            color: white;
+            cursor: pointer;
+        }
+        button.reactivate { background: #15803d; }
+        .message {
+            padding: 12px;
+            margin: 12px 0;
+            border-radius: 6px;
+            background: #e2e8f0;
+        }
+        .success { background: #dcfce7; }
+        .danger { background: #fee2e2; }
+        a { color: #1d4ed8; }
+        .table-wrap { overflow-x: auto; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Administrator Accounts</h1>
+    <p>Review administrator accounts and manage account access.</p>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for category, message in messages %}
+            <div class="message {{ category }}">{{ message }}</div>
+        {% endfor %}
+    {% endwith %}
+
+    <div class="table-wrap">
+    <table>
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>Username</th>
+                <th>Created (EAT)</th>
+                <th>Status</th>
+                <th>Action</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for account in accounts %}
+            <tr>
+                <td>{{ account[0] }}</td>
+                <td>{{ account[1] }}</td>
+                <td>{{ account[2]|eat_datetime }}</td>
+                <td>
+                    {% if account[3] == 1 %}
+                        <span class="status-active">Active</span>
+                    {% else %}
+                        <span class="status-inactive">Inactive</span>
+                    {% endif %}
+                </td>
+                <td>
+                    {% if account[3] == 1 and account[0] != current_administrator_id %}
+                        <form method="POST"
+                              action="{{ url_for(
+                                  'administrator_account_deactivate',
+                                  administrator_id=account[0]
+                              ) }}"
+                              onsubmit="return confirm(
+                                  'Deactivate this administrator account?'
+                              );">
+                            <input type="hidden"
+                                   name="csrf_token"
+                                   value="{{ csrf_token() }}">
+                            <button type="submit">DEACTIVATE</button>
+                        </form>
+                    {% elif account[3] == 0 and account[0] != current_administrator_id %}
+                        <form method="POST"
+                              action="{{ url_for(
+                                  'administrator_account_reactivate',
+                                  administrator_id=account[0]
+                              ) }}"
+                              onsubmit="return confirm(
+                                  'Reactivate this administrator account?'
+                              );">
+                            <input type="hidden"
+                                   name="csrf_token"
+                                   value="{{ csrf_token() }}">
+                            <button type="submit" class="reactivate">REACTIVATE</button>
+                        </form>
+                    {% elif account[0] == current_administrator_id %}
+                        Current account
+                    {% else %}
+                        No action available
+                    {% endif %}
+                </td>
+            </tr>
+        {% else %}
+            <tr>
+                <td colspan="5">No administrator accounts found.</td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+
+    <p><a href="{{ url_for('dashboard') }}">Return to dashboard</a></p>
+</main>
+</body>
+</html>

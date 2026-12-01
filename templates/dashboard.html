@@ -84,12 +84,20 @@
 
 
         .scan-message {
-            background: #dcfce7;
-            border-left: 5px solid #16a34a;
             padding: 15px;
             margin-bottom: 25px;
             border-radius: 5px;
             font-weight: bold;
+        }
+
+        .scan-message.success {
+            background: #dcfce7;
+            border-left: 5px solid #16a34a;
+        }
+
+        .scan-message.failed {
+            background: #fee2e2;
+            border-left: 5px solid #dc2626;
         }
 
 
@@ -526,6 +534,97 @@
             }
 
         }
+
+        /* ====================================================
+           EVENT TREND AND ADMINISTRATOR ACTIVITY
+           ==================================================== */
+
+        .dashboard-extra {
+            display: grid;
+            grid-template-columns: 1.15fr 1fr;
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+
+        .dashboard-extra .section {
+            min-width: 0;
+            margin-bottom: 0;
+        }
+
+        .dashboard-extra h2 {
+            color: #172554;
+            font-size: 18px;
+            margin-top: 0;
+        }
+
+        .comparison-summary {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 10px;
+            margin: 18px 0;
+        }
+
+        .comparison-metric {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 12px;
+            min-width: 0;
+        }
+
+        .comparison-metric span,
+        .comparison-metric small {
+            display: block;
+            color: #64748b;
+            font-size: 12px;
+        }
+
+        .comparison-metric strong {
+            display: block;
+            color: #172554;
+            font-size: 21px;
+            margin: 6px 0;
+            overflow-wrap: anywhere;
+        }
+
+        @media (max-width: 520px) {
+            .comparison-summary {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .trend-chart-container {
+            position: relative;
+            height: 260px;
+            width: 100%;
+        }
+
+        .activity-success {
+            display: inline-block;
+            padding: 4px 8px;
+            border-radius: 12px;
+            background: #dcfce7;
+            color: #166534;
+            font-size: 12px;
+            font-weight: bold;
+        }
+
+        .activity-failed {
+            display: inline-block;
+            padding: 4px 8px;
+            border-radius: 12px;
+            background: #fee2e2;
+            color: #991b1b;
+            font-size: 12px;
+            font-weight: bold;
+        }
+
+        @media (max-width: 850px) {
+            .dashboard-extra {
+                grid-template-columns: 1fr;
+            }
+        }
+
     </style>
 
 </head>
@@ -599,6 +698,20 @@
         </a>
 
         <a
+            href="{{ url_for('administrator_invitations') }}"
+            class="button secondary"
+        >
+            👤 ADMINISTRATOR INVITATIONS
+        </a>
+
+        <a
+            href="{{ url_for('administrator_accounts') }}"
+            class="button secondary"
+        >
+            👥 ADMINISTRATOR ACCOUNTS
+        </a>
+
+        <a
             href="{{ url_for('device_management') }}"
             class="button secondary"
         >
@@ -633,9 +746,9 @@
          SCAN MESSAGE
          ==================================================== -->
 
-    {% if scan_count is not none %}
+    {% if scan_status == "success" %}
 
-        <div class="scan-message">
+        <div class="scan-message success" role="status">
 
             Network scan completed successfully.
 
@@ -643,11 +756,18 @@
             device(s) detected.
 
             {% if last_scan %}
-
-                Latest observation:
-                {{ last_scan }}
-
+                <br>
+                Latest observation: {{ last_scan }}
             {% endif %}
+
+        </div>
+
+    {% elif scan_status == "failed" %}
+
+        <div class="scan-message failed" role="alert">
+
+            Network scan failed. No successful scan result was recorded.
+            Please check the application logs and try again.
 
         </div>
 
@@ -734,6 +854,101 @@
 </div>
 
 <!-- ====================================================
+     RECENT NETWORK SCAN HISTORY
+     ==================================================== -->
+
+<div class="section">
+
+    <h2>Recent Scan History</h2>
+
+    <p>
+        The ten most recent manual and scheduled network scans.
+        All timestamps are displayed in East Africa Time (EAT).
+    </p>
+
+    <div class="table-container">
+
+        {% if scan_history %}
+
+        <table>
+
+            <thead>
+                <tr>
+                    <th>Run ID</th>
+                    <th>Source</th>
+                    <th>Status</th>
+                    <th>Started At (EAT)</th>
+                    <th>Finished At (EAT)</th>
+                    <th>Devices Observed</th>
+                    <th>Failure Details</th>
+                </tr>
+            </thead>
+
+            <tbody>
+
+                {% for scan in scan_history %}
+
+                <tr>
+                    <td>{{ scan[0] }}</td>
+                    <td>{{ scan[1]|capitalize }}</td>
+
+                    <td>
+                        {% if scan[2] == "success" %}
+                            <span class="status authorized">Success</span>
+                        {% elif scan[2] == "failed" %}
+                            <span class="status unauthorized">Failed</span>
+                        {% else %}
+                            <span class="status unknown">Running</span>
+                        {% endif %}
+                    </td>
+
+                    <td>{{ scan[3]|eat_datetime }}</td>
+
+                    <td>
+                        {% if scan[4] %}
+                            {{ scan[4]|eat_datetime }}
+                        {% else %}
+                            —
+                        {% endif %}
+                    </td>
+
+                    <td>
+                        {% if scan[5] is not none %}
+                            {{ scan[5] }}
+                        {% else %}
+                            —
+                        {% endif %}
+                    </td>
+
+                    <td>
+                        {% if scan[6] %}
+                            {{ scan[6]|truncate(180, True) }}
+                        {% else %}
+                            —
+                        {% endif %}
+                    </td>
+                </tr>
+
+                {% endfor %}
+
+            </tbody>
+
+        </table>
+
+        {% else %}
+
+        <div class="empty">
+            No scan history records are available yet.
+            Run a manual scan to create the first record.
+        </div>
+
+        {% endif %}
+
+    </div>
+
+</div>
+
+<!-- ====================================================
      ARCHIVED DEVICE REDISCOVERY ALERTS
      ==================================================== -->
 
@@ -762,7 +977,7 @@
         <p><strong>Event ID:</strong> {{ event[0] }}</p>
         <p><strong>IP Address:</strong> {{ event[2] or "N/A" }}</p>
         <p><strong>MAC Address:</strong> {{ event[3] or "N/A" }}</p>
-        <p><strong>Detected:</strong> {{ event[4] }}</p>
+        <p><strong>Detected:</strong> {{ event[4]|eat_datetime }}</p>
         <p><strong>Severity:</strong> {{ event[5] }}</p>
         <p><strong>Status:</strong> {{ event[7] }}</p>
 
@@ -820,6 +1035,18 @@
 
                         <th>
                             Status
+                        </th>
+
+                        <th>
+                            Vendor
+                        </th>
+
+                        <th>
+                            MAC Type
+                        </th>
+
+                        <th>
+                            MAC Assessment
                         </th>
 
                         <th>
@@ -899,6 +1126,18 @@
 
                         </td>
 
+
+                        <td>
+                            {{ device[5] }}
+                        </td>
+
+                        <td>
+                            {{ device[6] }}
+                        </td>
+
+                        <td>
+                            {{ device[7] }}
+                        </td>
 
                         <td>
                             {{ device[4] }}
@@ -1218,7 +1457,7 @@
                         <!-- TIMESTAMP -->
 
                         <td>
-                            {{ event[4] }}
+                            {{ event[4]|eat_datetime }}
                         </td>
 
 
@@ -1466,6 +1705,109 @@
 
 </div>
 
+
+<!-- ========================================================
+     EVENT TRENDS AND ADMINISTRATOR ACTIVITY
+     ======================================================== -->
+
+<div class="dashboard-extra">
+
+    <div class="section">
+
+        <h2>Security Events - Last 7 Days</h2>
+
+        <p>Daily recorded security events, grouped by East Africa calendar date.</p>
+
+        <div class="comparison-summary">
+            <div class="comparison-metric">
+                <span>Previous 7 days</span>
+                <strong>{{ previous_event_total }}</strong>
+            </div>
+
+            <div class="comparison-metric">
+                <span>Current 7 days</span>
+                <strong>{{ current_event_total }}</strong>
+            </div>
+
+            <div class="comparison-metric">
+                <span>Change</span>
+                <strong>
+                    {% if event_percentage_change is none %}
+                        New activity
+                    {% elif event_percentage_change > 0 %}
+                        +{{ event_percentage_change }}%
+                    {% elif event_percentage_change < 0 %}
+                        {{ event_percentage_change }}%
+                    {% else %}
+                        0%
+                    {% endif %}
+                </strong>
+                <small>{{ event_comparison_status }}</small>
+            </div>
+        </div>
+
+        <div class="trend-chart-container">
+            <canvas id="eventTrendChart"></canvas>
+        </div>
+
+    </div>
+
+    <div class="section">
+
+        <h2>Recent Administrator Activity</h2>
+
+        <p>Latest authentication and administrator-management actions.</p>
+
+        <div class="table-container">
+
+            {% if recent_admin_activity %}
+
+            <table id="adminActivityTable">
+
+                <thead>
+                    <tr>
+                        <th>Administrator</th>
+                        <th>Action</th>
+                        <th>Outcome</th>
+                        <th>Source IP</th>
+                        <th>Timestamp (EAT)</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    {% for activity in recent_admin_activity %}
+                    <tr>
+                        <td>{{ activity[0] or "Unknown" }}</td>
+                        <td>{{ activity[1] }}</td>
+                        <td>
+                            {% if activity[2] %}
+                                <span class="activity-success">Successful</span>
+                            {% else %}
+                                <span class="activity-failed">Failed</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ activity[4] or "—" }}</td>
+                        <td>{{ activity[3]|eat_datetime }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+
+            </table>
+
+            {% else %}
+
+            <div class="empty">
+                No administrator activity has been recorded.
+            </div>
+
+            {% endif %}
+
+        </div>
+
+    </div>
+
+</div>
+
 <!-- ========================================================
      FOOTER
      ======================================================== -->
@@ -1648,6 +1990,52 @@
             data: severityData,
 
             options: commonChartOptions
+        }
+    );
+
+
+    // ============================================================
+    // SEVEN-DAY SECURITY EVENT TREND (EAT)
+    // ============================================================
+
+    new Chart(
+        document.getElementById("eventTrendChart"),
+        {
+            type: "line",
+            data: {
+                labels: {{ event_trend_labels | tojson }},
+                datasets: [
+                    {
+                        label: "Previous 7 days",
+                        data: {{ previous_event_trend_values | tojson }},
+                        tension: 0.25,
+                        fill: false
+                    },
+                    {
+                        label: "Current 7 days",
+                        data: {{ event_trend_values | tojson }},
+                        tension: 0.25,
+                        fill: false
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: {
+                        display: true
+                    }
+                },
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        ticks: {
+                            precision: 0
+                        }
+                    }
+                }
+            }
         }
     );
 
