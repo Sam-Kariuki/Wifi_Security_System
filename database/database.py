@@ -1461,6 +1461,94 @@ def migrate_device_enrollment_invitations():
         connection.close()
 
 
+
+# ============================================================
+# NUMERIC DEVICE ENROLLMENT CODE MIGRATION
+# ============================================================
+
+def migrate_device_enrollment_codes():
+    """
+    Store administrator-issued numeric enrollment codes as hashes.
+    Codes are single-use, expire, and have a limited attempt count.
+    Safe to execute repeatedly.
+    """
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_enrollment_codes (
+                code_hash TEXT PRIMARY KEY
+                    CHECK (length(code_hash) = 64),
+
+                created_by INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+
+                consumed_at TEXT,
+                consumed_identity_id TEXT,
+
+                failed_attempts INTEGER NOT NULL DEFAULT 0
+                    CHECK (failed_attempts BETWEEN 0 AND 5),
+
+                locked_at TEXT,
+
+                FOREIGN KEY (created_by)
+                    REFERENCES administrators(id)
+                    ON DELETE RESTRICT,
+
+                FOREIGN KEY (consumed_identity_id)
+                    REFERENCES device_identities(identity_id)
+                    ON DELETE RESTRICT,
+
+                CHECK (expires_at > created_at),
+
+                CHECK (
+                    (consumed_at IS NULL
+                     AND consumed_identity_id IS NULL)
+                    OR
+                    (consumed_at IS NOT NULL
+                     AND consumed_identity_id IS NOT NULL)
+                )
+            )
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_device_enrollment_codes_expiry
+            ON device_enrollment_codes(expires_at)
+        """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_device_enrollment_codes_creator
+            ON device_enrollment_codes(created_by, created_at)
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_enrollment_code_attempts (
+                source_hash TEXT PRIMARY KEY
+                    CHECK (length(source_hash) = 64),
+                failed_attempts INTEGER NOT NULL DEFAULT 0
+                    CHECK (failed_attempts >= 0),
+                window_started_at TEXT NOT NULL,
+                locked_until TEXT
+            )
+        """)
+
+        connection.commit()
+        print("Numeric device enrollment-code migration completed.")
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
 def migrate_evidence_chain():
     """Create the forensic evidence hash-chain table if required."""
     from security.evidence_chain import ensure_chain_table

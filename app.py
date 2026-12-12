@@ -46,6 +46,7 @@ from database.database import (
     migrate_evidence_chain,
     migrate_administrator_invitations,
     migrate_scan_runs,
+    migrate_device_enrollment_codes,
     start_scan_run,
     finish_scan_run,
 )
@@ -57,6 +58,8 @@ from reports.forensic_report import generate_device_management_audit_pdf
 from security.device_identity import (
     create_enrollment_invitation,
     enroll_device_with_invitation,
+    create_enrollment_code,
+    enroll_device_with_code,
     set_identity_status,
     issue_authentication_challenge,
     verify_authentication,
@@ -2104,10 +2107,13 @@ def device_identity_enrollment():
         return redirect(url_for("login"))
 
     invitation = None
+    enrollment_code = None
+    enrollment_code_expiry = None
 
     if request.method == "POST":
         validate_csrf_token()
 
+        action = request.form.get("action", "create_token")
         submitted_lifetime = request.form.get(
             "lifetime_minutes",
             "10"
@@ -2116,8 +2122,27 @@ def device_identity_enrollment():
         allowed_lifetimes = {"5", "10", "15", "30"}
 
         if submitted_lifetime not in allowed_lifetimes:
-            flash("Select a valid invitation lifetime.", "error")
-        else:
+            flash("Select a valid enrollment lifetime.", "error")
+
+        elif action == "create_code":
+            try:
+                result = create_enrollment_code(
+                    administrator_id,
+                    int(submitted_lifetime)
+                )
+                enrollment_code = result["code"]
+                enrollment_code_expiry = result["expires_at"]
+
+            except ValueError as error:
+                flash(str(error), "error")
+
+            except Exception:
+                flash(
+                    "The numeric enrollment code could not be created.",
+                    "error"
+                )
+
+        elif action == "create_token":
             try:
                 invitation = create_enrollment_invitation(
                     administrator_id,
@@ -2133,6 +2158,9 @@ def device_identity_enrollment():
                     "error"
                 )
 
+        else:
+            flash("Invalid enrollment action.", "error")
+
     pending_identities = get_pending_device_identities()
 
     (
@@ -2147,7 +2175,9 @@ def device_identity_enrollment():
         registered_identities=registered_identities,
         identity_mac_history=identity_mac_history,
         authentication_history=authentication_history,
-        invitation=invitation
+        invitation=invitation,
+        enrollment_code=enrollment_code,
+        enrollment_code_expiry=enrollment_code_expiry
     ))
 
     # Protect the one-time invitation token displayed in this response.
@@ -2247,6 +2277,92 @@ def api_device_enrollment():
         return jsonify({
             "success": False,
             "error": "The enrollment request could not be processed."
+        }), 500
+
+
+
+@app.route(
+    "/api/v1/device-enrollment/code",
+    methods=["POST"]
+)
+def api_device_enrollment_with_code():
+    """Enroll an endpoint using an administrator-issued numeric code."""
+
+    if not request.is_json:
+        return jsonify({
+            "success": False,
+            "error": "JSON request required."
+        }), 400
+
+    payload = request.get_json(silent=True)
+
+    required_fields = {
+        "enrollment_code",
+        "public_key",
+        "device_name"
+    }
+
+    if not isinstance(payload, dict) or set(payload) != required_fields:
+        return jsonify({
+            "success": False,
+            "error": "Invalid enrollment request."
+        }), 400
+
+    enrollment_code = payload["enrollment_code"]
+    encoded_public_key = payload["public_key"]
+    device_name = payload["device_name"]
+
+    if not all(isinstance(value, str) for value in (
+        enrollment_code, encoded_public_key, device_name
+    )):
+        return jsonify({
+            "success": False,
+            "error": "Invalid enrollment request."
+        }), 400
+
+    if not 32 <= len(encoded_public_key) <= 128:
+        return jsonify({
+            "success": False,
+            "error": "Invalid public-key encoding."
+        }), 400
+
+    try:
+        public_key = base64.b64decode(
+            encoded_public_key,
+            validate=True
+        )
+
+        result = enroll_device_with_code(
+            enrollment_code=enrollment_code,
+            public_key=public_key,
+            device_name=device_name,
+            source_ip=request.remote_addr or ""
+        )
+
+        response = jsonify({
+            "success": True,
+            "message": "Device enrolled and awaiting administrator approval.",
+            "identity_id": result["identity_id"],
+            "fingerprint": result["fingerprint"],
+            "status": result["status"]
+        })
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return response, 201
+
+    except (ValueError, binascii.Error):
+        return jsonify({
+            "success": False,
+            "error": "Enrollment rejected."
+        }), 400
+
+    except Exception:
+        app.logger.exception(
+            "Numeric device enrollment failed unexpectedly."
+        )
+        return jsonify({
+            "success": False,
+            "error": "Enrollment could not be processed."
         }), 500
 
 
@@ -2523,6 +2639,7 @@ if __name__ == "__main__":
     migrate_evidence_chain()
     migrate_administrator_invitations()
     migrate_scan_runs()
+    migrate_device_enrollment_codes()
 
     print()
 
@@ -2572,4 +2689,10 @@ if __name__ == "__main__":
 
     print()
 
-    app.run(debug=True)
+    app.run(
+        host="192.168.0.100",
+        port=5000,
+        debug=False,
+        use_reloader=False,
+        ssl_context=("certificates/server.crt", "certificates/server.key"),
+    )

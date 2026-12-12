@@ -12,10 +12,16 @@ import sys
 
 from pathlib import Path
 
-from endpoint_agent.key_manager import (
-    DEFAULT_STORAGE,
-    generate_device_keypair,
-)
+if sys.platform == "win32":
+    from endpoint_agent.windows_key_manager import (
+        DEFAULT_STORAGE,
+        generate_device_keypair,
+    )
+else:
+    from endpoint_agent.key_manager import (
+        DEFAULT_STORAGE,
+        generate_device_keypair,
+    )
 
 
 def provision():

@@ -11,10 +11,18 @@ from urllib.request import (
     build_opener,
 )
 
-from endpoint_agent.key_manager import (
-    load_public_key,
-    sign_challenge,
-)
+import sys
+
+if sys.platform == "win32":
+    from endpoint_agent.windows_key_manager import (
+        load_public_key,
+        sign_challenge,
+    )
+else:
+    from endpoint_agent.key_manager import (
+        load_public_key,
+        sign_challenge,
+    )
 
 
 REQUEST_TIMEOUT = 10
@@ -198,6 +206,71 @@ def enroll_device(
     result = _post_json(
         server_url,
         ENROLLMENT_PATH,
+        payload,
+        timeout,
+        ca_file,
+    )
+
+    if (
+        result.get("success") is not True
+        or not isinstance(result.get("identity_id"), str)
+        or result.get("status") != "PENDING"
+    ):
+        raise EndpointClientError(
+            "Server did not return a valid pending enrollment."
+        )
+
+    return {
+        "identity_id": result["identity_id"],
+        "fingerprint": result.get("fingerprint"),
+        "status": result["status"],
+        "message": result.get("message", ""),
+    }
+
+
+
+def enroll_device_with_code(
+    server_url,
+    enrollment_code,
+    device_name,
+    storage_dir=None,
+    timeout=REQUEST_TIMEOUT,
+    ca_file=None,
+):
+    """
+    Enroll an endpoint using an administrator-issued numeric code.
+
+    The server registers the endpoint as PENDING.
+    Administrator approval is still required.
+    The endpoint private key is never transmitted.
+    """
+    if (
+        not isinstance(enrollment_code, str)
+        or len(enrollment_code) != 8
+        or not enrollment_code.isascii()
+        or not enrollment_code.isdigit()
+    ):
+        raise ValueError("Enrollment code must contain exactly eight digits.")
+
+    if not isinstance(device_name, str):
+        raise ValueError("Device name must be text.")
+
+    device_name = device_name.strip()
+
+    if not 1 <= len(device_name) <= 100:
+        raise ValueError("Device name must contain 1–100 characters.")
+
+    public_key = load_public_key(storage_dir)
+
+    payload = {
+        "enrollment_code": enrollment_code,
+        "public_key": base64.b64encode(public_key).decode("ascii"),
+        "device_name": device_name,
+    }
+
+    result = _post_json(
+        server_url,
+        "/api/v1/device-enrollment/code",
         payload,
         timeout,
         ca_file,

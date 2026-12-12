@@ -182,6 +182,53 @@
                 · Lifetime: {{ invitation.lifetime_minutes }} minutes
             </p>
         {% endif %}
+
+        <hr>
+
+        <h3>Generate Numeric Enrollment Code</h3>
+        <p>
+            Generate an eight-digit, single-use code for endpoint enrollment.
+            The code is stored as a hash and expires after the selected period.
+        </p>
+
+        <form method="POST" action="{{ url_for('device_identity_enrollment') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="create_code">
+
+            <label for="code_lifetime_minutes">Numeric code lifetime</label>
+            <select id="code_lifetime_minutes" name="lifetime_minutes">
+                <option value="5">5 minutes</option>
+                <option value="10" selected>10 minutes</option>
+                <option value="15">15 minutes</option>
+                <option value="30">30 minutes</option>
+            </select>
+
+            <p>
+                <button class="button" type="submit">
+                    Generate Numeric Code
+                </button>
+            </p>
+        </form>
+
+        {% if enrollment_code %}
+            <div class="notice">
+                <strong>Important:</strong>
+                This numeric code is displayed only in this response.
+                Share it only with the intended endpoint administrator.
+                It expires at {{ enrollment_code_expiry|eat_datetime }}.
+                It can be used once. Do not include it in screenshots,
+                reports, URLs, or public messages.
+            </div>
+
+            <label for="numeric-enrollment-code">One-time numeric enrollment code</label>
+            <input id="numeric-enrollment-code"
+                   type="text"
+                   value="{{ enrollment_code }}"
+                   readonly
+                   inputmode="numeric"
+                   autocomplete="off"
+                   spellcheck="false">
+        {% endif %}
     </section>
 
     <section class="section">

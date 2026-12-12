@@ -800,3 +800,249 @@ def enroll_device_with_invitation(
 
     finally:
         connection.close()
+
+
+# ============================================================
+# NUMERIC DEVICE ENROLLMENT CODES
+# ============================================================
+
+def create_enrollment_code(actor_id, lifetime_minutes=10):
+    """Issue a one-time, administrator-authorized eight-digit code."""
+
+    if (
+        not isinstance(actor_id, int)
+        or isinstance(actor_id, bool)
+        or actor_id <= 0
+    ):
+        raise ValueError("A valid administrator ID is required.")
+
+    if lifetime_minutes not in (5, 10, 15, 30):
+        raise ValueError("Unsupported enrollment-code lifetime.")
+
+    now = _now()
+    created_at = _timestamp(now)
+    expires_at = _timestamp(
+        now + timedelta(minutes=lifetime_minutes)
+    )
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        cursor.execute("""
+            SELECT id FROM administrators
+            WHERE id = ? AND is_active = 1
+        """, (actor_id,))
+
+        if cursor.fetchone() is None:
+            raise ValueError("Active administrator account not found.")
+
+        for _ in range(10):
+            code = f"{secrets.randbelow(100_000_000):08d}"
+            code_hash = hashlib.sha256(code.encode("ascii")).hexdigest()
+
+            cursor.execute("""
+                INSERT OR IGNORE INTO device_enrollment_codes (
+                    code_hash, created_by, created_at, expires_at
+                ) VALUES (?, ?, ?, ?)
+            """, (code_hash, actor_id, created_at, expires_at))
+
+            if cursor.rowcount == 1:
+                break
+        else:
+            raise RuntimeError("Could not generate a unique enrollment code.")
+
+        _audit(
+            cursor,
+            None,
+            "ENROLLMENT_CODE_ISSUED",
+            "ADMINISTRATOR",
+            str(actor_id),
+            {"expires_at": expires_at}
+        )
+
+        connection.commit()
+
+        return {
+            "code": code,
+            "expires_at": expires_at,
+            "lifetime_minutes": lifetime_minutes
+        }
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def enroll_device_with_code(
+    enrollment_code,
+    public_key,
+    device_name,
+    source_ip
+):
+    """
+    Redeem a one-time numeric code and register an Ed25519 identity.
+
+    Failed guesses are rate-limited per requesting source.
+    Only the code hash is stored. New identities remain PENDING.
+    """
+
+    if (
+        not isinstance(enrollment_code, str)
+        or re.fullmatch(r"[0-9]{8}", enrollment_code) is None
+    ):
+        raise ValueError("Enrollment rejected.")
+
+    if not isinstance(public_key, bytes) or len(public_key) != 32:
+        raise ValueError("Invalid device public key.")
+
+    if not isinstance(device_name, str):
+        raise ValueError("Invalid device name.")
+
+    device_name = device_name.strip()
+    if not device_name or len(device_name) > 100:
+        raise ValueError("Invalid device name.")
+
+    if not isinstance(source_ip, str) or not source_ip.strip():
+        raise ValueError("Enrollment rejected.")
+
+    Ed25519PublicKey.from_public_bytes(public_key)
+
+    now = _now()
+    now_text = _timestamp(now)
+    source_hash = hashlib.sha256(
+        source_ip.strip().encode("utf-8")
+    ).hexdigest()
+    code_hash = hashlib.sha256(
+        enrollment_code.encode("ascii")
+    ).hexdigest()
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        cursor.execute("""
+            SELECT failed_attempts, window_started_at, locked_until
+            FROM device_enrollment_code_attempts
+            WHERE source_hash = ?
+        """, (source_hash,))
+        attempt = cursor.fetchone()
+
+        if attempt and attempt[2]:
+            if datetime.fromisoformat(attempt[2]) > now:
+                connection.rollback()
+                raise ValueError("Enrollment temporarily unavailable.")
+
+        cursor.execute("""
+            SELECT created_by, expires_at, consumed_at
+            FROM device_enrollment_codes
+            WHERE code_hash = ?
+        """, (code_hash,))
+        code_row = cursor.fetchone()
+
+        valid_code = (
+            code_row is not None
+            and code_row[2] is None
+            and datetime.fromisoformat(code_row[1]) > now
+        )
+
+        if not valid_code:
+            if attempt is None:
+                failures = 1
+                window_start = now
+            else:
+                previous_start = datetime.fromisoformat(attempt[1])
+                if now - previous_start >= timedelta(minutes=15):
+                    failures = 1
+                    window_start = now
+                else:
+                    failures = attempt[0] + 1
+                    window_start = previous_start
+
+            locked_until = (
+                _timestamp(now + timedelta(minutes=15))
+                if failures >= 5 else None
+            )
+
+            cursor.execute("""
+                INSERT INTO device_enrollment_code_attempts (
+                    source_hash, failed_attempts,
+                    window_started_at, locked_until
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(source_hash) DO UPDATE SET
+                    failed_attempts = excluded.failed_attempts,
+                    window_started_at = excluded.window_started_at,
+                    locked_until = excluded.locked_until
+            """, (
+                source_hash,
+                failures,
+                _timestamp(window_start),
+                locked_until
+            ))
+
+            connection.commit()
+            raise ValueError("Enrollment rejected.")
+
+        fingerprint = hashlib.sha256(public_key).hexdigest()
+        identity_id = "DEV-" + uuid.uuid4().hex[:12].upper()
+
+        cursor.execute("""
+            INSERT INTO device_identities (
+                identity_id, public_key, key_fingerprint,
+                device_name, status, created_at
+            ) VALUES (?, ?, ?, ?, 'PENDING', ?)
+        """, (
+            identity_id,
+            public_key,
+            fingerprint,
+            device_name,
+            now_text
+        ))
+
+        cursor.execute("""
+            UPDATE device_enrollment_codes
+            SET consumed_at = ?, consumed_identity_id = ?
+            WHERE code_hash = ?
+              AND consumed_at IS NULL
+              AND expires_at > ?
+        """, (now_text, identity_id, code_hash, now_text))
+
+        if cursor.rowcount != 1:
+            raise ValueError("Enrollment rejected.")
+
+        _audit(
+            cursor,
+            identity_id,
+            "IDENTITY_REGISTERED",
+            "SYSTEM",
+            str(code_row[0]),
+            {"status": "PENDING", "fingerprint": fingerprint,
+             "enrollment_method": "NUMERIC_CODE"}
+        )
+
+        cursor.execute("""
+            DELETE FROM device_enrollment_code_attempts
+            WHERE source_hash = ?
+        """, (source_hash,))
+
+        connection.commit()
+
+        return {
+            "identity_id": identity_id,
+            "fingerprint": fingerprint,
+            "status": "PENDING"
+        }
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
