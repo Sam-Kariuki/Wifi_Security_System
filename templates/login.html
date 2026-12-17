@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Administrator Login | Wi-Fi Security System</title>
+    <title>Sign In | Wi-Fi Security System</title>
 
     <style>
         * {
@@ -100,7 +100,7 @@
         <h2>Wi-Fi Security System</h2>
 
         <p class="subtitle">
-            Administrator Authentication
+            System User Authentication
         </p>
 
         {% with messages = get_flashed_messages(with_categories=true) %}
@@ -145,6 +145,12 @@
             </button>
 
         </form>
+
+        <p style="text-align:center; margin-top:20px; font-size:14px;">
+            Have an invitation?
+            <a href="{{ url_for('administrator_register') }}"
+               style="color:#93c5fd;">Register as a Viewer</a>
+        </p>
 
         <div class="footer">
             Wi-Fi Security Monitoring and Forensic Analysis

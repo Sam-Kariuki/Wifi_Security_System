@@ -26,23 +26,47 @@
         }
 
 
+
         header {
             background: #172554;
             color: white;
-            padding: 25px;
+            padding: 20px 25px;
         }
 
+        .header-inner {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+        }
 
-        header h1 {
+        .header-title h1 {
             margin: 0 0 8px 0;
             font-size: 28px;
         }
 
-
-        header p {
+        .header-title p {
             margin: 0;
             font-size: 15px;
             opacity: 0.9;
+        }
+
+        .header-logout {
+            margin-left: auto;
+        }
+
+        .logout-button {
+            background: #dc2626;
+            border: 0;
+            cursor: pointer;
+            font-family: inherit;
+            font-size: 14px;
+        }
+
+        .logout-button:hover {
+            background: #b91c1c;
+            opacity: 1;
         }
 
 
@@ -638,15 +662,17 @@
      ======================================================== -->
 
 <header>
+    <div class="header-inner">
+        <div class="header-title">
+            <h1>Wi-Fi Security Monitoring System</h1>
+            <p>Unauthorized Device Detection and Forensic Analysis</p>
+        </div>
 
-    <h1>
-        Wi-Fi Security Monitoring System
-    </h1>
-
-    <p>
-        Unauthorized Device Detection and Forensic Analysis
-    </p>
-
+        <form method="POST" action="{{ url_for('logout') }}" class="header-logout">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="button logout-button">LOG OUT</button>
+        </form>
+    </div>
 </header>
 
 
@@ -660,6 +686,7 @@
     <div class="controls">
 
 
+        {% if is_owner %}
         <form
            method="POST"
             action="{{ url_for('scan_network') }}"
@@ -677,7 +704,7 @@
     </button>
 
 </form>
-
+        {% endif %}
 
         <a
             href="{{ url_for('forensic_timeline') }}"
@@ -688,6 +715,14 @@
 
         </a>
 
+        <a
+            href="{{ url_for('forensic_evidence_verification') }}"
+            class="button secondary"
+        >
+            🔐 FORENSIC EVIDENCE VERIFICATION
+        </a>
+
+        {% if is_owner %}
         <a
             href="{{ url_for('device_identity_enrollment') }}"
             class="button secondary"
@@ -710,6 +745,7 @@
         >
             👥 ADMINISTRATOR ACCOUNTS
         </a>
+        {% endif %}
 
         <a
             href="{{ url_for('device_management') }}"
@@ -723,23 +759,57 @@
 
     </div>
 
-<form
-    method="POST"
-    action="{{ url_for('logout') }}"
-    style="display: inline;"
->
+<section style="margin: 18px 0; padding: 16px; border: 1px solid #ccc; border-radius: 8px;">
+    <h3>Automatic Network Scanning</h3>
 
-    <input
-        type="hidden"
-        name="csrf_token"
-        value="{{ csrf_token() }}"
-    >
+    {% if is_owner %}
+    <p>
+        Current status:
+        <strong>
+            {% if scheduler_config.enabled %}Enabled{% else %}Disabled{% endif %}
+        </strong>
+    </p>
 
-    <button type="submit" class="button">
-        LOGOUT
-    </button>
+    <form method="POST" action="{{ url_for('update_recurring_scan_settings') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
-</form>
+        <label>
+            <input type="checkbox" name="enabled" value="1"
+                {% if scheduler_config.enabled %}checked{% endif %}>
+            Enable automatic network scans
+        </label>
+
+        <br><br>
+
+        <label for="scheduler_interval">Scan interval:</label>
+        <select id="scheduler_interval" name="interval_minutes">
+            {% for interval in scheduler_intervals %}
+            <option value="{{ interval }}"
+                {% if scheduler_config.interval_minutes == interval %}selected{% endif %}>
+                Every {{ interval }} minutes
+            </option>
+            {% endfor %}
+        </select>
+
+        <button type="submit" class="button">
+            SAVE SCHEDULER SETTINGS
+        </button>
+    </form>
+    {% else %}
+    <p>
+        Automatic scanning is
+        {% if scheduler_config.enabled %}enabled{% else %}disabled{% endif %}.
+        Only the system owner can change scheduler settings.
+    </p>
+    {% endif %}
+
+    <small>
+        The scheduler runs as a separate service process.
+        Saved settings are read automatically by that process.
+    </small>
+</section>
+
+
 
 
     <!-- ====================================================

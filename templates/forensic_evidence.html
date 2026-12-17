@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Forensic Evidence Verification</title>
+    <style>
+        body {
+            margin: 0;
+            background: #f1f5f9;
+            color: #1e293b;
+            font-family: Arial, sans-serif;
+        }
+        header {
+            background: #172554;
+            color: white;
+            padding: 24px;
+            text-align: center;
+        }
+        main {
+            width: min(1000px, 92%);
+            margin: 28px auto;
+        }
+        .panel {
+            background: white;
+            border-radius: 9px;
+            padding: 22px;
+            margin-bottom: 20px;
+            box-shadow: 0 2px 8px rgba(0,0,0,.07);
+        }
+        .result {
+            padding: 13px;
+            border-radius: 6px;
+            margin: 12px 0;
+            overflow-wrap: anywhere;
+        }
+        .pass { background: #dcfce7; color: #166534; }
+        .fail { background: #fee2e2; color: #991b1b; }
+        .neutral { background: #e2e8f0; color: #334155; }
+        .button {
+            display: inline-block;
+            padding: 11px 16px;
+            margin: 5px 5px 5px 0;
+            border: 0;
+            border-radius: 5px;
+            background: #1d4ed8;
+            color: white;
+            text-decoration: none;
+            cursor: pointer;
+            font-size: 14px;
+        }
+        .secondary { background: #475569; }
+        input[type=file] { display: block; margin: 14px 0; }
+        code { overflow-wrap: anywhere; }
+        .muted { color: #64748b; font-size: 14px; }
+    </style>
+</head>
+<body>
+<header>
+    <h1>Forensic Evidence Verification</h1>
+    <p>Wi-Fi Security Monitoring and Forensic Analysis System</p>
+</header>
+
+<main>
+    <a class="button secondary" href="{{ url_for('dashboard') }}">
+        Back to Dashboard
+    </a>
+
+    <section class="panel">
+        <h2>Current Evidence Checks</h2>
+
+        <h3>1. Hash-chain verification</h3>
+        <div class="result {{ 'pass' if chain.valid else 'fail' }}">
+            <strong>{{ 'VALID' if chain.valid else 'FAILED' }}</strong>
+            <p>Records checked: {{ chain.checked }}</p>
+            <p>{{ chain.error or 'Hash links and record hashes passed verification.' }}</p>
+        </div>
+
+        <h3>2. Database-to-evidence comparison</h3>
+        <div class="result {{ 'pass' if database_check.valid else 'fail' }}">
+            <strong>{{ 'VALID' if database_check.valid else 'MISMATCH FOUND' }}</strong>
+            <p>Records checked: {{ database_check.checked }}</p>
+            <p>Verification scope: {{ database_check.scope }}</p>
+            {% if database_check.mismatches %}
+                <ul>
+                {% for item in database_check.mismatches %}
+                    <li>
+                        Chain record {{ item.chain_id }}:
+                        {{ item.reason }}
+                    </li>
+                {% endfor %}
+                </ul>
+            {% else %}
+                <p>No mismatches were found in the checked records.</p>
+            {% endif %}
+        </div>
+
+        <h3>Latest chain reference</h3>
+        <div class="result neutral">
+            <p>Latest record ID: {{ latest_id if latest_id is not none else 'None' }}</p>
+            <p>Latest record hash:</p>
+            <code>{{ latest_hash or 'No evidence-chain records yet.' }}</code>
+            <p>Total records: {{ chain_count }}</p>
+        </div>
+    </section>
+
+    <section class="panel">
+        <h2>External Anchor Manifest</h2>
+        <p>
+            An anchor manifest records the current chain count and latest
+            hash. Download it and retain it separately from this application's
+            database. It is a reference snapshot, not a third-party signature
+            or a guarantee against alteration of both the database and manifest.
+        </p>
+
+        {% if is_owner %}
+        <form method="POST" action="{{ url_for('download_evidence_anchor') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button class="button" type="submit">Download Anchor Manifest</button>
+        </form>
+        {% else %}
+        <p class="muted">Only an OWNER administrator can export an anchor manifest.</p>
+        {% endif %}
+
+        <h3>Verify a previously retained manifest</h3>
+        <form method="POST"
+              action="{{ url_for('verify_evidence_anchor') }}"
+              enctype="multipart/form-data">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="file" name="anchor_file" accept=".json,application/json" required>
+            <button class="button secondary" type="submit">Verify Retained Manifest</button>
+        </form>
+
+        {% if anchor_result %}
+        <div class="result {{ 'pass' if anchor_result.valid else 'fail' }}">
+            <strong>{{ 'ANCHOR MATCH' if anchor_result.valid else 'ANCHOR DOES NOT MATCH' }}</strong>
+            <p>{{ anchor_result.error or 'The current chain matches the retained manifest.' }}</p>
+            {% if anchor_result.current_record_count is defined %}
+                <p>Anchored records: {{ anchor_result.anchored_record_count }}</p>
+                <p>Current records: {{ anchor_result.current_record_count }}</p>
+                <p>Anchored latest hash: <code>{{ anchor_result.anchored_latest_hash }}</code></p>
+                <p>Current latest hash: <code>{{ anchor_result.current_latest_hash }}</code></p>
+            {% endif %}
+        </div>
+        {% endif %}
+    </section>
+</main>
+</body>
+</html>

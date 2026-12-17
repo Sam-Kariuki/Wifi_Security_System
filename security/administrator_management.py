@@ -95,7 +95,7 @@ def create_administrator_invitation(
         cursor.execute("BEGIN IMMEDIATE")
 
         cursor.execute("""
-            SELECT username
+            SELECT username, role
             FROM administrators
             WHERE id = ?
               AND is_active = 1
@@ -105,6 +105,9 @@ def create_administrator_invitation(
 
         if creator is None:
             raise ValueError("Active administrator account not found.")
+
+        if creator[1] != "OWNER":
+            raise ValueError("Only the system Owner can issue invitations.")
 
         cursor.execute("""
             INSERT INTO administrator_invitations (
@@ -138,6 +141,89 @@ def create_administrator_invitation(
             "expires_at": _timestamp(expires),
             "lifetime_minutes": lifetime_minutes
         }
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def register_first_administrator(
+    username,
+    password,
+    source_ip=None
+):
+    """Create the first full administrator on a fresh installation."""
+
+    if (
+        not isinstance(username, str)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username)
+    ):
+        raise ValueError(
+            "Username must contain 3–32 letters, numbers, dots, "
+            "underscores or hyphens."
+        )
+
+    if (
+        not isinstance(password, str)
+        or not 12 <= len(password) <= 1024
+    ):
+        raise ValueError("Password must contain at least 12 characters.")
+
+    password_hash = generate_password_hash(password)
+    now = _timestamp(_now())
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        count = cursor.execute("""
+            SELECT COUNT(*)
+            FROM administrators
+        """).fetchone()[0]
+
+        if count != 0:
+            raise ValueError(
+                "Initial administrator registration is already closed."
+            )
+
+        cursor.execute("""
+            INSERT INTO administrators (
+                username,
+                password_hash,
+                created_at,
+                is_active,
+                role
+            )
+            VALUES (?, ?, ?, 1, 'OWNER')
+        """, (username, password_hash, now))
+
+        administrator_id = cursor.lastrowid
+
+        _audit(
+            cursor,
+            administrator_id,
+            username,
+            "INITIAL_ADMINISTRATOR_REGISTERED",
+            True,
+            source_ip
+        )
+
+        connection.commit()
+
+        return {
+            "administrator_id": administrator_id,
+            "username": username
+        }
+
+    except sqlite3.IntegrityError as error:
+        connection.rollback()
+        raise ValueError(
+            "Initial administrator registration could not be completed."
+        ) from error
 
     except Exception:
         connection.rollback()
@@ -193,7 +279,8 @@ def register_administrator(
             SELECT
                 invitation.created_by,
                 administrator.username,
-                administrator.is_active
+                administrator.is_active,
+                administrator.role
             FROM administrator_invitations AS invitation
             JOIN administrators AS administrator
               ON administrator.id = invitation.created_by
@@ -204,21 +291,26 @@ def register_administrator(
 
         invitation = cursor.fetchone()
 
-        if invitation is None or invitation[2] != 1:
+        if (
+            invitation is None
+            or invitation[2] != 1
+            or invitation[3] != "OWNER"
+        ):
             raise ValueError(
-                "Invalid, expired or unavailable administrator invitation."
+                "Invalid, expired or unavailable Viewer invitation."
             )
 
-        creator_id, creator_username, _ = invitation
+        creator_id, creator_username, _, _ = invitation
 
         cursor.execute("""
             INSERT INTO administrators (
                 username,
                 password_hash,
                 created_at,
-                is_active
+                is_active,
+                role
             )
-            VALUES (?, ?, ?, 1)
+            VALUES (?, ?, ?, 1, 'VIEWER')
         """, (username, password_hash, now))
 
         new_administrator_id = cursor.lastrowid
@@ -306,7 +398,7 @@ def deactivate_administrator(
         cursor.execute("BEGIN IMMEDIATE")
 
         cursor.execute("""
-            SELECT username
+            SELECT username, role
             FROM administrators
             WHERE id = ?
               AND is_active = 1
@@ -316,8 +408,11 @@ def deactivate_administrator(
         if actor is None:
             raise ValueError("Your administrator account is not active.")
 
+        if actor[1] != "OWNER":
+            raise ValueError("Only the system Owner can manage accounts.")
+
         cursor.execute("""
-            SELECT username, is_active
+            SELECT username, is_active, role
             FROM administrators
             WHERE id = ?
         """, (target_id,))
@@ -325,6 +420,9 @@ def deactivate_administrator(
 
         if target is None:
             raise ValueError("Administrator account not found.")
+
+        if target[2] == "OWNER":
+            raise ValueError("The system Owner account cannot be deactivated.")
 
         if target[1] != 1:
             raise ValueError("This administrator is already inactive.")
@@ -397,7 +495,7 @@ def reactivate_administrator(actor_id, target_id, source_ip=None):
         cursor.execute("BEGIN IMMEDIATE")
 
         cursor.execute("""
-            SELECT username
+            SELECT username, role
             FROM administrators
             WHERE id = ? AND is_active = 1
         """, (actor_id,))
@@ -406,8 +504,11 @@ def reactivate_administrator(actor_id, target_id, source_ip=None):
         if actor is None:
             raise ValueError("Your administrator account is not active.")
 
+        if actor[1] != "OWNER":
+            raise ValueError("Only the system Owner can manage accounts.")
+
         cursor.execute("""
-            SELECT username, is_active
+            SELECT username, is_active, role
             FROM administrators
             WHERE id = ?
         """, (target_id,))
@@ -415,6 +516,9 @@ def reactivate_administrator(actor_id, target_id, source_ip=None):
 
         if target is None:
             raise ValueError("Administrator account not found.")
+
+        if target[2] == "OWNER":
+            raise ValueError("The system Owner account cannot be managed here.")
 
         if target[1] == 1:
             raise ValueError("This administrator account is already active.")

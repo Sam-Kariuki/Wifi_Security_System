@@ -1,4 +1,7 @@
 
+import os
+import ipaddress
+import json
 import hmac
 import secrets
 import base64
@@ -26,25 +29,29 @@ from flask import (
 )
 
 from werkzeug.security import check_password_hash
+from flask.sessions import SecureCookieSessionInterface
 
 from security.administrator_management import (
     create_administrator_invitation,
     register_administrator,
+    register_first_administrator,
     deactivate_administrator,
     reactivate_administrator,
 )
 
 from database.database import (
     get_connection,
-    reset_evaluation_data,
+    initialize_application_database,
     archive_device,
     restore_device,
     authorize_device,
     deactivate_device_authorization,
     get_device_archive_status,
     get_device_management_audit,
+    DEVICE_OWNER_TYPES,
     migrate_evidence_chain,
     migrate_administrator_invitations,
+    migrate_administrator_roles,
     migrate_scan_runs,
     migrate_device_enrollment_codes,
     start_scan_run,
@@ -52,8 +59,21 @@ from database.database import (
 )
 
 from detection.device_detection import detect_devices
+from security.metadata_correlation import analyze_metadata_correlations
+from monitor.scheduler_settings import (
+    get_scheduler_settings,
+    save_scheduler_settings,
+    ALLOWED_INTERVALS,
+)
 from reports.forensic_report import generate_forensic_report
 from reports.forensic_report import generate_device_management_audit_pdf
+
+from security.evidence_chain import verify_chain
+from security.forensic_integrity import (
+    verify_database_records,
+    create_anchor_manifest,
+    verify_anchor_manifest,
+)
 
 from security.device_identity import (
     create_enrollment_invitation,
@@ -72,31 +92,62 @@ app = Flask(__name__)
 app.config["DISPLAY_TIMEZONE"] = "Africa/Nairobi"
 app.jinja_env.filters["eat_datetime"] = format_eat
 
-# Load the persistent secret key from the protected file.
+# Load and protect the persistent Flask secret key.
+from security.platform_security import (
+    secure_directory,
+    secure_private_file,
+)
+
 SECRET_KEY_FILE = (
     Path(__file__).resolve().parent
     / "instance"
     / "flask_secret_key"
 )
 
-if not SECRET_KEY_FILE.is_file():
-    raise RuntimeError("Flask secret key file is missing.")
+secure_directory(SECRET_KEY_FILE.parent)
 
-if SECRET_KEY_FILE.stat().st_mode & 0o077:
-    raise RuntimeError(
-        "Flask secret key permissions are too permissive."
+# Create the secret exclusively on fresh installations.
+if not SECRET_KEY_FILE.exists():
+    generated_secret = secrets.token_hex(32)
+
+    file_descriptor = os.open(
+        str(SECRET_KEY_FILE),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
     )
+
+    with os.fdopen(file_descriptor, "w") as secret_file:
+        secret_file.write(generated_secret)
+
+secure_private_file(SECRET_KEY_FILE)
 
 app.secret_key = SECRET_KEY_FILE.read_text().strip()
 
 if len(app.secret_key) < 64:
     raise RuntimeError("Flask secret key is invalid.")
 
+class RequestAwareSessionInterface(SecureCookieSessionInterface):
+    """Require Secure cookies except for direct localhost HTTP development."""
+
+    def get_cookie_secure(self, app):
+        if request.is_secure:
+            return True
+
+        try:
+            client_address = ipaddress.ip_address(request.remote_addr)
+        except (ValueError, TypeError):
+            return True
+
+        return not client_address.is_loopback
+
+
+app.session_interface = RequestAwareSessionInterface()
+
 # Session security settings.
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=False,
+    SESSION_COOKIE_SECURE=True,
     PERMANENT_SESSION_LIFETIME=1800,
     MAX_CONTENT_LENGTH=16 * 1024
 )
@@ -213,6 +264,35 @@ def login_required(view_function):
     return wrapped_view
 
 
+def owner_required(view_function):
+    """Allow only active full administrators to access a route."""
+
+    @wraps(view_function)
+    @login_required
+    def wrapped_view(*args, **kwargs):
+        administrator_id = session.get("administrator_id")
+        connection = get_connection()
+
+        try:
+            account = connection.execute(
+                """
+                SELECT role
+                FROM administrators
+                WHERE id = ? AND is_active = 1
+                """,
+                (administrator_id,)
+            ).fetchone()
+        finally:
+            connection.close()
+
+        if account is None or account[0] != "OWNER":
+            abort(403, description="Administrator privileges are required.")
+
+        return view_function(*args, **kwargs)
+
+    return wrapped_view
+
+
 def is_active_administrator(administrator_id):
     """Confirm that the session administrator is still active."""
 
@@ -243,9 +323,109 @@ def is_active_administrator(administrator_id):
 
 @app.context_processor
 def inject_security_functions():
+    is_owner = False
+    current_role = None
+
+    administrator_id = session.get("administrator_id")
+
+    if administrator_id is not None:
+        connection = get_connection()
+        try:
+            account = connection.execute(
+                """
+                SELECT role
+                FROM administrators
+                WHERE id = ? AND is_active = 1
+                """,
+                (administrator_id,)
+            ).fetchone()
+
+            if account:
+                current_role = account[0]
+                is_owner = current_role == "OWNER"
+        finally:
+            connection.close()
+
     return {
-        "csrf_token": generate_csrf_token
+        "csrf_token": generate_csrf_token,
+        "is_owner": is_owner,
+        "current_role": current_role
     }
+
+
+def first_administrator_exists():
+    connection = get_connection()
+    try:
+        return connection.execute("""
+            SELECT 1
+            FROM administrators
+            LIMIT 1
+        """).fetchone() is not None
+    finally:
+        connection.close()
+
+
+@app.route("/setup", methods=["GET", "POST"])
+def initial_administrator_setup():
+
+    # First-administrator registration is restricted to the local host.
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        abort(403)
+
+    if first_administrator_exists():
+        flash(
+            "Initial registration is closed. Please sign in.",
+            "info"
+        )
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        validate_csrf_token()
+
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
+
+        if password != confirm_password:
+            flash("The passwords do not match.", "danger")
+            return render_template(
+                "initial_administrator_setup.html",
+                csrf_token=generate_csrf_token
+            )
+
+        try:
+            administrator = register_first_administrator(
+                username,
+                password,
+                request.remote_addr
+            )
+
+            session.clear()
+            session["administrator_id"] = administrator["administrator_id"]
+            session["administrator_username"] = administrator["username"]
+            session.permanent = True
+            generate_csrf_token()
+
+            log_authentication_event(
+                administrator["username"],
+                "LOGIN",
+                True,
+                administrator["administrator_id"]
+            )
+
+            flash(
+                "Initial administrator account created successfully.",
+                "success"
+            )
+            return redirect(url_for("dashboard"))
+
+        except ValueError as error:
+            flash(str(error), "danger")
+
+    return render_template(
+        "initial_administrator_setup.html",
+        csrf_token=generate_csrf_token
+    )
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -254,6 +434,10 @@ def login():
     # Redirect administrators who are already logged in.
     if session.get("administrator_id"):
         return redirect(url_for("dashboard"))
+
+    # Fresh installations must create their first administrator.
+    if not first_administrator_exists():
+        return redirect(url_for("initial_administrator_setup"))
 
     if request.method == "POST":
 
@@ -335,7 +519,7 @@ def login():
 
 
 @app.route("/administrator/invitations", methods=["GET", "POST"])
-@login_required
+@owner_required
 def administrator_invitations():
     """Allow active administrators to issue registration invitations."""
 
@@ -370,7 +554,7 @@ def administrator_invitations():
 
 
 @app.route("/administrator/accounts", methods=["GET"])
-@login_required
+@owner_required
 def administrator_accounts():
     """Display administrator accounts to authenticated administrators."""
 
@@ -378,7 +562,7 @@ def administrator_accounts():
 
     try:
         accounts = connection.execute("""
-            SELECT id, username, created_at, is_active
+            SELECT id, username, created_at, is_active, role
             FROM administrators
             ORDER BY created_at ASC, id ASC
         """).fetchall()
@@ -397,7 +581,7 @@ def administrator_accounts():
     "/administrator/accounts/<int:administrator_id>/deactivate",
     methods=["POST"]
 )
-@login_required
+@owner_required
 def administrator_account_deactivate(administrator_id):
     """Deactivate another administrator with safeguards and auditing."""
 
@@ -427,7 +611,7 @@ def administrator_account_deactivate(administrator_id):
     "/administrator/accounts/<int:administrator_id>/reactivate",
     methods=["POST"]
 )
-@login_required
+@owner_required
 def administrator_account_reactivate(administrator_id):
     """Reactivate an inactive administrator with CSRF and audit controls."""
 
@@ -451,7 +635,7 @@ def administrator_account_reactivate(administrator_id):
 
 @app.route("/administrator/register", methods=["GET", "POST"])
 def administrator_register():
-    """Register an administrator using a valid one-time invitation."""
+    """Register a read-only Viewer using a valid one-time invitation."""
 
     if session.get("administrator_id"):
         if is_active_administrator(session["administrator_id"]):
@@ -478,7 +662,7 @@ def administrator_register():
                 )
 
                 flash(
-                    "Administrator account created. You can now sign in.",
+                    "Viewer account created successfully. You can now sign in.",
                     "success"
                 )
                 return redirect(url_for("login"))
@@ -657,7 +841,8 @@ def get_device_observations(mac_address):
             ip_address,
             mac_address,
             hostname,
-            observed_at
+            observed_at,
+            hostname_source
         FROM device_observations
         WHERE UPPER(TRIM(mac_address))
               = UPPER(TRIM(?))
@@ -1087,6 +1272,8 @@ def dashboard():
     finally:
         scan_history_connection.close()
 
+    scheduler_config = get_scheduler_settings()
+
     last_scan = get_last_observation_time()
 
     scan_count = request.args.get("scan_count")
@@ -1126,6 +1313,8 @@ def dashboard():
 
         scan_status=scan_status,
         scan_history=scan_history,
+        scheduler_config=scheduler_config,
+        scheduler_intervals=ALLOWED_INTERVALS,
 
 
         # New event statistics
@@ -1161,11 +1350,97 @@ def dashboard():
     )
 
 # ============================================================
+# ============================================================
+def launch_scheduler_service():
+    """Launch the scheduler as a detached process if it is not already active."""
+    import subprocess
+    import sys
+
+    project_root = Path(__file__).resolve().parent
+    command = [
+        sys.executable,
+        "-m",
+        "monitor.scheduler_service",
+    ]
+
+    try:
+        if os.name == "nt":
+            flags = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            )
+            subprocess.Popen(
+                command,
+                cwd=str(project_root),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                close_fds=True,
+            )
+        else:
+            subprocess.Popen(
+                command,
+                cwd=str(project_root),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        return True, None
+    except OSError as error:
+        return False, str(error)
+
+
+# RECURRING SCAN SCHEDULER SETTINGS
+# ============================================================
+
+@app.route("/scheduler/settings", methods=["POST"])
+@owner_required
+def update_recurring_scan_settings():
+    validate_csrf_token()
+
+    enabled = request.form.get("enabled") == "1"
+
+    try:
+        interval_minutes = int(request.form.get("interval_minutes", "15"))
+        save_scheduler_settings(
+            enabled,
+            interval_minutes,
+            session["administrator_id"],
+        )
+        if enabled:
+            launched, launch_error = launch_scheduler_service()
+            if launched:
+                flash(
+                    "Recurring scan settings saved. "
+                    "The scheduler service is being started.",
+                    "success",
+                )
+            else:
+                flash(
+                    "Settings were saved, but the scheduler could not "
+                    f"be launched: {launch_error}",
+                    "error",
+                )
+        else:
+            flash(
+                "Recurring scans disabled. The scheduler will stop "
+                "scheduling new scans.",
+                "success",
+            )
+    except (ValueError, TypeError) as error:
+        flash(str(error), "error")
+
+    return redirect(url_for("dashboard"))
+
+
 # NETWORK SCANNING
 # ============================================================
 
 @app.route("/scan", methods=["POST"])
-@login_required
+@owner_required
 def scan_network():
 
     validate_csrf_token()
@@ -1183,7 +1458,7 @@ def scan_network():
             initiated_by=session["administrator_id"]
         )
 
-        detected_devices = detect_devices()
+        detected_devices = detect_devices(scan_run_id=scan_run_id)
         device_count = len(detected_devices)
 
         finish_scan_run(
@@ -1260,6 +1535,53 @@ def forensic_timeline():
     )
 
 # ============================================================
+# READ-ONLY FORENSIC METADATA CORRELATION
+# ============================================================
+
+def get_metadata_correlation(mac_address, observations):
+    """Compare network observations with historical authenticated metadata."""
+    connection = get_connection()
+    try:
+        related_observations = connection.execute("""
+            SELECT
+                id,
+                ip_address,
+                mac_address,
+                hostname,
+                observed_at,
+                hostname_source
+            FROM device_observations
+            ORDER BY observed_at DESC, id DESC
+            LIMIT 1000
+        """).fetchall()
+
+        authenticated_history = connection.execute("""
+            SELECT
+                h.identity_id,
+                i.device_name,
+                h.ip_address,
+                h.mac_address,
+                h.hostname,
+                h.verified_at,
+                i.status
+            FROM device_connection_history AS h
+            JOIN device_identities AS i
+              ON i.identity_id = h.identity_id
+            ORDER BY h.verified_at DESC, h.id DESC
+            LIMIT 500
+        """).fetchall()
+    finally:
+        connection.close()
+
+    return analyze_metadata_correlations(
+        mac_address,
+        observations,
+        related_observations=related_observations,
+        authenticated_history=authenticated_history,
+    )
+
+
+# ============================================================
 # FORENSIC REPORT GENERATION
 # ============================================================
 
@@ -1278,10 +1600,30 @@ def generate_event_report(event_id):
 
     observations = get_device_observations(mac_address)
 
+    connection = get_connection()
+    try:
+        integrity_results = {
+            "chain": verify_chain(connection),
+            "database": verify_database_records(connection),
+        }
+        latest = connection.execute("""
+            SELECT record_hash
+            FROM evidence_chain
+            ORDER BY id DESC
+            LIMIT 1
+        """).fetchone()
+        integrity_results["latest_hash"] = latest[0] if latest else None
+    finally:
+        connection.close()
+
     report_path = generate_forensic_report(
         event,
         device,
-        observations
+        observations,
+        integrity=integrity_results,
+        metadata_correlation=get_metadata_correlation(
+            mac_address, observations
+        )
     )
 
     return send_file(
@@ -1312,6 +1654,9 @@ def event_investigation(event_id):
     device_archive_status = get_device_archive_status(mac_address)
 
     observations = get_device_observations(mac_address)
+    metadata_correlation = get_metadata_correlation(
+        mac_address, observations
+    )
 
     return render_template(
         "event_investigation.html",
@@ -1324,7 +1669,9 @@ def event_investigation(event_id):
 
         observations=observations,
 
-        observation_count=len(observations)
+        observation_count=len(observations),
+
+        metadata_correlation=metadata_correlation
     )
 
 
@@ -1333,7 +1680,7 @@ def event_investigation(event_id):
 # ============================================================
 
 @app.route("/event/<int:event_id>/update", methods=["POST"])
-@login_required
+@owner_required
 def update_security_event(event_id):
 
     validate_csrf_token()
@@ -1843,7 +2190,7 @@ def export_device_management_audit_pdf():
 
 
 @app.route("/devices/authorize", methods=["POST"])
-@login_required
+@owner_required
 def authorize_device_route():
 
     validate_csrf_token()
@@ -1860,11 +2207,14 @@ def authorize_device_route():
         return redirect(url_for("device_management"))
 
     try:
+        owner_type = request.form.get("owner_type", "School").strip()
+
         result = authorize_device(
             mac_address,
             device_name,
             session["administrator_id"],
-            session["administrator_username"]
+            session["administrator_username"],
+            owner_type=owner_type,
         )
 
         if result:
@@ -1879,7 +2229,7 @@ def authorize_device_route():
 
 
 @app.route("/devices/deactivate", methods=["POST"])
-@login_required
+@owner_required
 def deactivate_device_route():
 
     validate_csrf_token()
@@ -1909,7 +2259,7 @@ def deactivate_device_route():
 
 
 @app.route("/devices/archive", methods=["POST"])
-@login_required
+@owner_required
 def archive_device_route():
 
     validate_csrf_token()
@@ -1939,7 +2289,7 @@ def archive_device_route():
 
 
 @app.route("/devices/restore", methods=["POST"])
-@login_required
+@owner_required
 def restore_device_route():
 
     validate_csrf_token()
@@ -2093,7 +2443,7 @@ def get_device_identity_history():
     "/device-identities/enrollment",
     methods=["GET", "POST"]
 )
-@login_required
+@owner_required
 def device_identity_enrollment():
 
     administrator_id = session.get("administrator_id")
@@ -2370,7 +2720,7 @@ def api_device_enrollment_with_code():
     "/device-identities/<identity_id>/approve",
     methods=["POST"]
 )
-@login_required
+@owner_required
 def approve_device_identity(identity_id):
 
     validate_csrf_token()
@@ -2634,65 +2984,139 @@ def api_device_authentication_verify():
 # APPLICATION START
 # ============================================================
 
+
+# ============================================================
+# FORENSIC EVIDENCE VERIFICATION
+# ============================================================
+
+@app.route("/forensic/evidence", methods=["GET"])
+@login_required
+def forensic_evidence_verification():
+    connection = get_connection()
+
+    try:
+        chain_result = verify_chain(connection)
+        database_result = verify_database_records(connection)
+
+        row = connection.execute("""
+            SELECT id, record_hash
+            FROM evidence_chain
+            ORDER BY id DESC
+            LIMIT 1
+        """).fetchone()
+
+        count = connection.execute(
+            "SELECT COUNT(*) FROM evidence_chain"
+        ).fetchone()[0]
+
+        latest_id = row[0] if row else None
+        latest_hash = row[1] if row else None
+
+    finally:
+        connection.close()
+
+    return render_template(
+        "forensic_evidence.html",
+        chain=chain_result,
+        database_check=database_result,
+        latest_id=latest_id,
+        latest_hash=latest_hash,
+        chain_count=count,
+        anchor_result=None,
+    )
+
+
+@app.route("/forensic/evidence/anchor", methods=["POST"])
+@owner_required
+def download_evidence_anchor():
+    validate_csrf_token()
+
+    connection = get_connection()
+    try:
+        manifest = create_anchor_manifest(connection)
+    finally:
+        connection.close()
+
+    output = io.BytesIO(
+        (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    )
+    output.seek(0)
+
+    return send_file(
+        output,
+        mimetype="application/json",
+        as_attachment=True,
+        download_name="wifi_security_evidence_anchor.json",
+    )
+
+
+@app.route("/forensic/evidence/verify-anchor", methods=["POST"])
+@login_required
+def verify_evidence_anchor():
+    validate_csrf_token()
+
+    uploaded = request.files.get("anchor_file")
+
+    if uploaded is None or not uploaded.filename:
+        abort(400, description="Select an anchor manifest to verify.")
+
+    raw = uploaded.read(16385)
+
+    if len(raw) > 16384:
+        abort(400, description="The anchor manifest exceeds the allowed size.")
+
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        abort(400, description="The uploaded anchor is not valid JSON.")
+
+    connection = get_connection()
+
+    try:
+        result = verify_anchor_manifest(connection, manifest)
+        chain_result = verify_chain(connection)
+        database_result = verify_database_records(connection)
+
+        row = connection.execute("""
+            SELECT id, record_hash
+            FROM evidence_chain
+            ORDER BY id DESC
+            LIMIT 1
+        """).fetchone()
+
+        count = connection.execute(
+            "SELECT COUNT(*) FROM evidence_chain"
+        ).fetchone()[0]
+
+    finally:
+        connection.close()
+
+    return render_template(
+        "forensic_evidence.html",
+        chain=chain_result,
+        database_check=database_result,
+        latest_id=row[0] if row else None,
+        latest_hash=row[1] if row else None,
+        chain_count=count,
+        anchor_result=result,
+    )
+
+
+
 if __name__ == "__main__":
+    import sys
+    from server_setup import initialize_server
 
-    migrate_evidence_chain()
-    migrate_administrator_invitations()
-    migrate_scan_runs()
-    migrate_device_enrollment_codes()
+    server_files = initialize_server(sys.modules[__name__])
 
-    print()
+    from security.server_config import build_server_config
 
-    print("=" * 60)
-
-    print("WI-FI SECURITY MONITORING SYSTEM")
-
-    print("=" * 60)
-
-    print()
-
-    print("Dashboard:")
-    print("http://127.0.0.1:5000")
-
-    print()
-
-    print("Network Scan:")
-    print("http://127.0.0.1:5000/scan")
-
-    print()
-
-    print("Forensic Timeline:")
-    print("http://127.0.0.1:5000/timeline")
-
-    print()
-
-    print("Security Event Investigation:")
-    print("http://127.0.0.1:5000/event/<event_id>")
-
-    print()
-
-    print("Security Event Update:")
-    print("POST /event/<event_id>/update")
-
-    print()
-
-    print("REGISTERED FLASK ROUTES:")
-
-    for rule in app.url_map.iter_rules():
-
-        print(
-            f"{rule.methods} "
-            f"{rule}"
-        )
-
-    print("=" * 60)
-
-    print()
+    server_config = build_server_config(server_files)
 
     app.run(
-        host="192.168.0.100",
-        port=5000,
+        host=server_config["host"],
+        port=server_config["port"],
         debug=False,
         use_reloader=False,
-        ssl_context=("certificates/server.crt", "certificates/server.key"),
+        ssl_context=server_config["ssl_context"],
     )

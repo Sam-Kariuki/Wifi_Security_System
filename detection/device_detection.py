@@ -3,60 +3,87 @@ from monitor.device_discovery import discover_devices
 from database.database import (
     save_device,
     update_device_status,
-    get_device_archive_status
+    get_device_archive_status,
+    normalize_hostname,
 )
 from detection.authorized_devices import is_authorized
+from security.device_identity import (
+    assess_discovered_device,
+    assess_mac_identity_conflict,
+)
+from security.event_severity import detection_severity
 from security.event_logger import (
     log_security_event,
     security_event_exists
 )
 
 
-
-
-def detect_devices():
+def detect_devices(scan_run_id=None):
     """
-    Discover network devices and determine their authorization status.
+    Discover devices and classify them using authorization records
+    and recent successful endpoint authentication.
 
-    Archived devices are flagged for administrator review.
-    Their existing status and archive state are preserved.
-    Every discovery is recorded in device observation history.
+    A changed MAC is a review indicator only. It does not prove
+    identity or grant authorization.
     """
-
     devices = discover_devices()
-
     results = []
 
     for device in devices:
-
         ip_address = device["ip"]
         mac_address = device["mac"].upper().strip()
+        hostname = normalize_hostname(device.get("hostname"))
 
-        # Check the device's archive state before classification
         archive_info = get_device_archive_status(mac_address)
 
-        # Record the discovery and preserve observation history
         save_device(
             ip_address,
-            mac_address
+            mac_address,
+            hostname=hostname,
+            scan_run_id=scan_run_id,
+            hostname_source=device.get("hostname_source", "unknown"),
         )
 
-        # Handle previously archived devices
-        if archive_info and archive_info["is_archived"]:
+        identity_info = assess_discovered_device(
+            ip_address,
+            mac_address,
+        )
+        identity_assessment = identity_info["assessment"]
 
+        # Recent successful authentication history is supporting evidence.
+        # A conflict never authenticates or blocks the observed device.
+        mac_conflict = assess_mac_identity_conflict(mac_address)
+
+        if mac_conflict["conflict"]:
+            if not security_event_exists(
+                mac_address,
+                "Possible MAC Identity Conflict"
+            ):
+                conflicting_ids = ", ".join(mac_conflict["identity_ids"])
+                log_security_event(
+                    event_type="Possible MAC Identity Conflict",
+                    ip_address=ip_address,
+                    mac_address=mac_address,
+                    severity="High",
+                    description=(
+                        "The observed MAC address appears in recent successful "
+                        "Ed25519 authentication history for multiple ACTIVE "
+                        "endpoint identities. Conflicting identity IDs: "
+                        f"{conflicting_ids}. This is a high-priority "
+                        "investigation indicator, not proof of MAC spoofing. "
+                        "Identity reassignment, endpoint changes or metadata "
+                        "errors may explain the conflict. The current network "
+                        "observation has not been cryptographically verified."
+                    )
+                )
+
+        if archive_info and archive_info["is_archived"]:
             status = "Archived — Review Required"
 
-            print(
-                f"Archived device observed again: {mac_address}. "
-                "Administrator review required."
-            )
-
-            # Record archived-device rediscovery without duplicates
             if not security_event_exists(
                 mac_address,
                 "Archived Device Rediscovered"
             ):
-
                 log_security_event(
                     event_type="Archived Device Rediscovered",
                     ip_address=ip_address,
@@ -69,66 +96,75 @@ def detect_devices():
                     )
                 )
 
-            else:
-
-                print(
-                    f"Existing archived-device review event found for "
-                    f"{mac_address}. No duplicate event created."
-                )
-
         else:
+            # Identity history is supporting evidence, not authorization.
+            if identity_assessment == "POSSIBLE_MAC_CHANGE":
+                if not security_event_exists(
+                    mac_address,
+                    "Possible Endpoint Identity Change"
+                ):
+                    log_security_event(
+                        event_type="Possible Endpoint Identity Change",
+                        ip_address=ip_address,
+                        mac_address=mac_address,
+                        severity="Low",
+                        description=(
+                            "A recently authenticated ACTIVE endpoint identity "
+                            "was previously observed at this IP address using "
+                            "a different MAC address. This is a review indicator "
+                            "only; the current device has not been cryptographically "
+                            "verified. IP reuse or network changes may explain "
+                            "the difference."
+                        )
+                    )
 
-            # Check whether the device is authorized
+            # Only administrator-approved MAC authorization grants this status.
             if is_authorized(mac_address):
-
                 status = "Authorized"
-
             else:
-
                 status = "Potentially Unauthorized"
 
-                # Prevent duplicate unauthorized-device events
                 if not security_event_exists(
                     mac_address,
                     "Unauthorized Device"
                 ):
-
                     log_security_event(
                         event_type="Unauthorized Device",
                         ip_address=ip_address,
                         mac_address=mac_address,
-                        severity="Medium",
+                        severity=detection_severity("Unauthorized Device", mac_address),
                         description=(
-                            "A network device was detected but its "
-                            "MAC address is not registered as authorized."
+                            "A network device was detected but its MAC address "
+                            "is not registered as authorized. Recent endpoint "
+                            "authentication history, if present, is supporting "
+                            "evidence and does not grant authorization."
                         )
                     )
 
-                else:
-
-                    print(
-                        f"Existing security event found for "
-                        f"{mac_address}. No duplicate event created."
-                    )
-
-            # Update status only for non-archived devices
-            update_device_status(
-                mac_address,
-                status
-            )
+        if not (archive_info and archive_info["is_archived"]):
+            update_device_status(mac_address, status)
 
         mac_analysis = analyze_mac_address(mac_address)
 
         results.append({
             "ip": ip_address,
             "mac": mac_address,
+            "hostname": hostname,
+            "scan_run_id": scan_run_id,
             "status": status,
+            "identity_assessment": identity_assessment,
+            "identity_id": identity_info["identity_id"],
+            "identity_device_name": identity_info["device_name"],
+            "identity_verified_at": identity_info["verified_at"],
+            "mac_identity_conflict": mac_conflict["conflict"],
+            "conflicting_identity_ids": mac_conflict["identity_ids"],
             "vendor": mac_analysis["vendor"],
             "address_type": mac_analysis["address_type"],
             "mac_assessment": mac_analysis["mac_assessment"],
         })
 
     return results
+
 
 
 

@@ -1,0 +1,17 @@
+IEEE OUI PUBLIC LISTING
+
+Data file: oui.csv
+Source package: Debian ieee-data
+Package version: 20240722
+Source: https://standards.ieee.org/develop/regauth/general.html
+
+The Debian ieee-data copyright notice identifies the IEEE OUI Public
+Listing as public domain. IEEE does not assert copyright or restrict
+distribution of this listing.
+
+The Debian package notice encourages users to obtain the listing directly
+from IEEE and update it regularly to maintain data integrity.
+
+This bundled file is a snapshot. Its presence does not guarantee that
+vendor assignments are current. Update it from an authoritative IEEE
+source when maintaining the application.

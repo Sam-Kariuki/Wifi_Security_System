@@ -41,6 +41,225 @@ def _timestamp(value=None):
     return value.isoformat(timespec="seconds")
 
 
+def assess_mac_identity_conflict(mac_address, freshness_seconds=None):
+    """
+    Identify a MAC address associated with multiple ACTIVE
+    cryptographic identities in recent successful authentication history.
+
+    This is an investigation indicator, not proof of spoofing.
+    It does not authenticate or authorize the current observation.
+    """
+    if freshness_seconds is None:
+        import os
+        try:
+            freshness_seconds = int(
+                os.environ.get(
+                    "WIFI_SECURITY_IDENTITY_FRESHNESS_SECONDS",
+                    "600"
+                )
+            )
+        except (TypeError, ValueError):
+            raise ValueError("Invalid identity freshness setting.")
+
+    if (
+        not isinstance(freshness_seconds, int)
+        or isinstance(freshness_seconds, bool)
+        or not 60 <= freshness_seconds <= 86400
+    ):
+        raise ValueError(
+            "Identity freshness must be between 60 and 86400 seconds."
+        )
+
+    if (
+        not isinstance(freshness_seconds, int)
+        or isinstance(freshness_seconds, bool)
+        or not 60 <= freshness_seconds <= 86400
+    ):
+        raise ValueError(
+            "Identity freshness must be between 60 and 86400 seconds."
+        )
+
+    normalized_mac = str(mac_address).strip().upper().replace(":", "-")
+
+    if not re.fullmatch(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", normalized_mac):
+        raise ValueError("Invalid MAC address.")
+
+    cutoff = (
+        _now() - timedelta(seconds=freshness_seconds)
+    ).isoformat(timespec="seconds")
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT
+                i.identity_id,
+                i.device_name,
+                MAX(h.verified_at) AS latest_verified_at
+            FROM device_identities AS i
+            JOIN device_connection_history AS h
+                ON h.identity_id = i.identity_id
+            WHERE i.status = 'ACTIVE'
+              AND h.verified_at >= ?
+              AND UPPER(REPLACE(h.mac_address, ':', '-')) = ?
+            GROUP BY i.identity_id, i.device_name
+            ORDER BY latest_verified_at DESC
+        """, (cutoff, normalized_mac))
+
+        rows = cursor.fetchall()
+        identities = [
+            {
+                "identity_id": row[0],
+                "device_name": row[1],
+                "verified_at": row[2],
+            }
+            for row in rows
+        ]
+
+        conflict = len(identities) >= 2
+
+        return {
+            "conflict": conflict,
+            "assessment": (
+                "POSSIBLE_MAC_IDENTITY_CONFLICT"
+                if conflict else "NO_MAC_IDENTITY_CONFLICT"
+            ),
+            "mac_address": normalized_mac,
+            "identity_count": len(identities),
+            "identities": identities,
+            "identity_ids": [
+                item["identity_id"] for item in identities
+            ],
+            "freshness_seconds": freshness_seconds,
+        }
+
+    finally:
+        connection.close()
+
+
+def assess_discovered_device(ip_address, mac_address, freshness_seconds=None):
+    """
+    Compare a discovered MAC address with recent successful
+    authentication history for an ACTIVE Ed25519 endpoint identity.
+    Use the discovered IP separately to identify possible MAC changes.
+
+    A matching authenticated MAC is supporting historical
+    correlation only. It does not authenticate the current ARP
+    observation or grant administrator authorization.
+    A changed MAC at the same recently authenticated IP is
+    only a review indicator, never proof of endpoint identity.
+    """
+    import os
+
+    if freshness_seconds is None:
+        try:
+            freshness_seconds = int(
+                os.environ.get(
+                    "WIFI_SECURITY_IDENTITY_FRESHNESS_SECONDS",
+                    "600"
+                )
+            )
+        except (TypeError, ValueError):
+            raise ValueError("Invalid identity freshness setting.")
+
+    if (
+        not isinstance(freshness_seconds, int)
+        or isinstance(freshness_seconds, bool)
+        or not 60 <= freshness_seconds <= 86400
+    ):
+        raise ValueError(
+            "Identity freshness must be between 60 and 86400 seconds."
+        )
+
+    mac_address = mac_address.strip().upper().replace(":", "-")
+    cutoff = (
+        _now() - timedelta(seconds=freshness_seconds)
+    ).isoformat(timespec="seconds")
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT
+                i.identity_id,
+                i.device_name,
+                h.ip_address,
+                h.mac_address,
+                h.hostname,
+                h.verified_at
+            FROM device_identities AS i
+            JOIN device_connection_history AS h
+                ON h.identity_id = i.identity_id
+            WHERE i.status = 'ACTIVE'
+              AND h.verified_at >= ?
+              AND UPPER(REPLACE(COALESCE(h.mac_address, ''), ':', '-')) = ?
+            ORDER BY h.verified_at DESC
+            LIMIT 1
+        """, (cutoff, mac_address))
+
+        match = cursor.fetchone()
+
+        if match:
+            return {
+                "assessment": "RECENT_IDENTITY_MATCH",
+                "identity_id": match[0],
+                "device_name": match[1],
+                "verified_at": match[5],
+                "previous_mac": match[3],
+            }
+
+        # Same IP with a different recently authenticated MAC is
+        # deliberately treated as a review indicator only.
+        cursor.execute("""
+            SELECT DISTINCT
+                i.identity_id,
+                i.device_name,
+                h.mac_address,
+                h.verified_at
+            FROM device_identities AS i
+            JOIN device_connection_history AS h
+                ON h.identity_id = i.identity_id
+            WHERE i.status = 'ACTIVE'
+              AND h.verified_at >= ?
+              AND h.ip_address = ?
+              AND h.mac_address IS NOT NULL
+            ORDER BY h.verified_at DESC
+        """, (cutoff, ip_address))
+
+        candidates = cursor.fetchall()
+
+        identities = {row[0] for row in candidates}
+
+        if len(identities) == 1 and candidates:
+            candidate = candidates[0]
+            previous_mac = (
+                candidate[2].strip().upper().replace(":", "-")
+            )
+
+            if previous_mac != mac_address:
+                return {
+                    "assessment": "POSSIBLE_MAC_CHANGE",
+                    "identity_id": candidate[0],
+                    "device_name": candidate[1],
+                    "verified_at": candidate[3],
+                    "previous_mac": previous_mac,
+                }
+
+        return {
+            "assessment": "NONE",
+            "identity_id": None,
+            "device_name": None,
+            "verified_at": None,
+            "previous_mac": None,
+        }
+
+    finally:
+        connection.close()
+
+
 def _audit(cursor, identity_id, action, actor_type,
            actor_id=None, details=None):
     timestamp = _timestamp()

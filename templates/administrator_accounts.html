@@ -56,7 +56,24 @@
 <body>
 <main>
     <h1>Administrator Accounts</h1>
-    <p>Review administrator accounts and manage account access.</p>
+    <p>Review system accounts, their roles and account access.</p>
+
+    <section style="margin:20px 0;padding:16px;background:#f8fafc;border-left:4px solid #2563eb;border-radius:6px;">
+        <h2>Role responsibilities</h2>
+        <p><strong>OWNER:</strong> Manages administrator accounts and invitations,
+        authorizes and archives devices, updates security-event investigations,
+        performs scans and changes recurring-scan settings.</p>
+        <p><strong>VIEWER:</strong> Has read-only access to monitoring records,
+        device information, investigation history, audit records and reports.
+        A Viewer cannot change system data or administrative settings.</p>
+        <p>Protect the Owner account and use Viewer accounts for observation
+        and presentation access. Deactivate accounts that no longer require access.</p>
+        <h2>System operating boundary</h2>
+        <p>This prototype observes devices visible through host-based network
+        discovery. It does not configure routers, disconnect devices, block
+        network access or replace router security controls. Router integration
+        is outside the current implementation scope.</p>
+    </section>
 
     {% with messages = get_flashed_messages(with_categories=true) %}
         {% for category, message in messages %}
@@ -70,6 +87,7 @@
             <tr>
                 <th>ID</th>
                 <th>Username</th>
+                <th>Role</th>
                 <th>Created (EAT)</th>
                 <th>Status</th>
                 <th>Action</th>
@@ -80,6 +98,7 @@
             <tr>
                 <td>{{ account[0] }}</td>
                 <td>{{ account[1] }}</td>
+                <td>{{ "Administrator" if account[4] == "OWNER" else "Viewer" }}</td>
                 <td>{{ account[2]|eat_datetime }}</td>
                 <td>
                     {% if account[3] == 1 %}
@@ -126,7 +145,7 @@
             </tr>
         {% else %}
             <tr>
-                <td colspan="5">No administrator accounts found.</td>
+                <td colspan="6">No system accounts found.</td>
             </tr>
         {% endfor %}
         </tbody>

@@ -5,7 +5,10 @@ from functools import lru_cache
 from pathlib import Path
 
 
-OUI_FILE = Path("/usr/share/ieee-data/oui.csv")
+# Prefer the bundled registry so vendor lookup works on Windows and Linux.
+# Retain the system path as a fallback for existing installations.
+OUI_FILE = Path(__file__).resolve().parent.parent / "data" / "oui.csv"
+SYSTEM_OUI_FILE = Path("/usr/share/ieee-data/oui.csv")
 
 
 def normalize_mac(mac_address):
@@ -24,10 +27,12 @@ def load_oui_registry():
     """Load the local IEEE MA-L registry without network access."""
     registry = {}
 
-    if not OUI_FILE.is_file():
+    registry_file = OUI_FILE if OUI_FILE.is_file() else SYSTEM_OUI_FILE
+
+    if not registry_file.is_file():
         return registry
 
-    with OUI_FILE.open("r", encoding="utf-8-sig", newline="") as handle:
+    with registry_file.open("r", encoding="utf-8-sig", newline="") as handle:
         for row in csv.DictReader(handle):
             assignment = (row.get("Assignment") or "").strip().upper()
             organization = (row.get("Organization Name") or "").strip()

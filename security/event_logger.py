@@ -1,5 +1,10 @@
 from database.database import get_connection
 from datetime import datetime, timezone
+from security.event_severity import (
+    normalize_event_severity,
+    severity_explanation,
+)
+
 
 
 def log_security_event(
@@ -10,6 +15,11 @@ def log_security_event(
     description
 ):
     """Record a security event and its evidence-chain entry atomically."""
+
+    severity = normalize_event_severity(event_type, severity, mac_address)
+    rationale = severity_explanation(event_type, severity, mac_address)
+    if rationale not in description:
+        description = f"{description} Severity rationale: {rationale}"
 
     connection = get_connection()
 
@@ -78,11 +88,12 @@ def security_event_exists(mac_address, event_type="Unauthorized Device"):
     cursor.execute("""
         SELECT id
         FROM security_events
-        WHERE mac_address = ?
+        WHERE UPPER(REPLACE(mac_address, ':', '-')) = ?
         AND event_type = ?
+        AND status IN ('Open', 'Under Investigation')
         LIMIT 1
     """, (
-        mac_address.upper(),
+        mac_address.upper().replace(":", "-"),
         event_type
     ))
 

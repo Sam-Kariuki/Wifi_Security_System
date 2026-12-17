@@ -607,6 +607,7 @@
         </div>
 
 
+        {% if is_owner %}
         <form
             method="POST"
             action="{{ url_for(
@@ -820,6 +821,7 @@
 
 
         </form>
+        {% endif %}
 
     </div>
 
@@ -980,6 +982,7 @@
 
                     <h3>Device Restoration Review</h3>
 
+                    {% if is_owner %}
                     <form
                         method="POST"
                         action="{{ url_for('restore_device_route') }}"
@@ -1028,6 +1031,7 @@
                         </button>
 
                     </form>
+                    {% endif %}
 
                 </div>
 
@@ -1093,6 +1097,10 @@
                             Observed At
                         </th>
 
+                        <th>
+                            Hostname Source
+                        </th>
+
                     </tr>
 
                 </thead>
@@ -1134,6 +1142,10 @@
                             {{ observation[4] }}
                         </td>
 
+                        <td>
+                            {{ observation[5] or 'unknown' }}
+                        </td>
+
                     </tr>
 
                 {% endfor %}
@@ -1154,6 +1166,86 @@
             {% endif %}
 
 
+        </div>
+
+    </div>
+
+
+    <!-- ====================================================
+         READ-ONLY METADATA CORRELATION
+         ==================================================== -->
+
+    <div class="section">
+
+        <h2>Read-only Metadata Correlation</h2>
+
+        <p>
+            This section compares historical network observations
+            with other observed metadata and successful Ed25519
+            endpoint authentication records.
+        </p>
+
+        <div class="success-info">
+            <strong>Scope:</strong>
+            {{ metadata_correlation.scope_note }}
+            <br>
+            <strong>Finding count:</strong>
+            {{ metadata_correlation.finding_count }}
+        </div>
+
+        {% if metadata_correlation.findings %}
+
+            {% for finding in metadata_correlation.findings %}
+
+                <div class="section">
+                    <h3>{{ finding.title }}</h3>
+                    <p>{{ finding.explanation }}</p>
+
+                    <div class="table-container">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Metadata Source</th>
+                                    <th>Timestamp (EAT)</th>
+                                    <th>IP Address</th>
+                                    <th>MAC Address</th>
+                                    <th>Hostname</th>
+                                    <th>Hostname Source</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for record in finding.records %}
+                                    <tr>
+                                        <td>{{ record.metadata_source }}</td>
+                                        <td>{{ record.timestamp | eat_datetime }}</td>
+                                        <td>{{ record.ip or 'N/A' }}</td>
+                                        <td>{{ record.mac or 'N/A' }}</td>
+                                        <td>{{ record.hostname or 'N/A' }}</td>
+                                        <td>{{ record.hostname_source or 'unknown' }}</td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+            {% endfor %}
+
+        {% else %}
+
+            <div class="empty">
+                No metadata correlation findings were identified
+                within the available comparison records.
+            </div>
+
+        {% endif %}
+
+        <div class="success-info">
+            <strong>Important interpretation:</strong>
+            These findings are contextual review indicators, not proof
+            of spoofing or device identity. They do not change event
+            severity, authorization, detection decisions, or original
+            evidence records.
         </div>
 
     </div>

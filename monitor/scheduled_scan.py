@@ -7,6 +7,7 @@ from pathlib import Path
 from detection.device_detection import detect_devices
 from database.database import (
     migrate_scan_runs,
+    migrate_device_observation_scan_link,
     start_scan_run,
     finish_scan_run,
 )
@@ -31,9 +32,10 @@ def main():
 
     try:
         migrate_scan_runs()
+        migrate_device_observation_scan_link()
         scan_run_id = start_scan_run("scheduled")
 
-        devices = detect_devices()
+        devices = detect_devices(scan_run_id=scan_run_id)
         device_count = len(devices)
 
         finish_scan_run(

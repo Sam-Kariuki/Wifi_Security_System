@@ -234,6 +234,9 @@
         Authorization classifies devices within this application.
         Archiving does not disconnect or block a device from the Wi-Fi network.
         Unknown devices should be verified before authorization.
+        Select the ownership category that best describes the device's
+        responsible owner when authorizing it. Hostnames are best-effort
+        network observations and are not proof of device identity.
     </div>
 
     <div class="section">
@@ -260,7 +263,7 @@
                         <th>Authorization</th>
                         <th>Archive Status</th>
                         <th>Last Seen</th>
-                        <th>Administrator Actions</th>
+                        <th>Management Actions</th>
                     </tr>
                 </thead>
 
@@ -305,6 +308,7 @@
                         <td>
                             <div class="actions">
 
+                                {% if is_owner %}
                                 {% if device[7] %}
 
                                     <form method="POST"
@@ -364,6 +368,21 @@
                                                    placeholder="Verified device name"
                                                    required>
 
+                                            <label for="owner_type_{{ device[0] }}">
+                                                Device ownership
+                                            </label>
+                                            <select name="owner_type"
+                                                    id="owner_type_{{ device[0] }}"
+                                                    required>
+                                                <option value="School">School</option>
+                                                <option value="Staff">Staff</option>
+                                                <option value="Student">Student</option>
+                                                <option value="Visitor">Visitor</option>
+                                                <option value="Researcher">Researcher</option>
+                                                <option value="Personal">Personal</option>
+                                                <option value="Other">Other</option>
+                                            </select>
+
                                             <button type="submit" class="success">
                                                 Authorize Device
                                             </button>
@@ -388,6 +407,7 @@
                                         </button>
                                     </form>
 
+                                {% endif %}
                                 {% endif %}
 
                             </div>

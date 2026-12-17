@@ -114,6 +114,7 @@ def create_database():
             ip_address TEXT NOT NULL,
             mac_address TEXT NOT NULL UNIQUE,
             hostname TEXT,
+            hostname_source TEXT NOT NULL DEFAULT 'unknown',
             status TEXT NOT NULL DEFAULT 'Unknown',
             first_seen TEXT NOT NULL,
             last_seen TEXT NOT NULL
@@ -176,7 +177,8 @@ def create_database():
             ip_address TEXT NOT NULL,
             mac_address TEXT NOT NULL,
             hostname TEXT,
-            observed_at TEXT NOT NULL
+            observed_at TEXT NOT NULL,
+            hostname_source TEXT NOT NULL DEFAULT 'unknown'
         )
     """)
 
@@ -393,104 +395,142 @@ def get_device_archive_status(mac_address):
         connection.close()
 
 # ============================================================
+# DEVICE OWNERSHIP AND HOSTNAME NORMALIZATION
+# ============================================================
+
+DEVICE_OWNER_TYPES = (
+    "School", "Staff", "Student", "Visitor",
+    "Researcher", "Personal", "Other",
+)
+
+
+def normalize_device_owner_type(value):
+    """Validate and normalize a device ownership category."""
+    supplied = str(value or "School").strip()
+    for allowed in DEVICE_OWNER_TYPES:
+        if supplied.casefold() == allowed.casefold():
+            return allowed
+    raise ValueError("Select a valid device ownership category.")
+
+
+def normalize_hostname(value):
+    """Normalize a discovered hostname; None means unavailable."""
+    if value is None:
+        return None
+    hostname = str(value).strip().rstrip(".").lower()
+    if not hostname:
+        return None
+    return hostname[:253]
+
+
+# ============================================================
 # SAVE DEVICE
 # ============================================================
 
-def save_device(ip_address, mac_address, hostname=None):
+def save_device(
+    ip_address,
+    mac_address,
+    hostname=None,
+    scan_run_id=None,
+    hostname_source="unknown",
+):
     """
-    Save a discovered device or update an existing device.
+    Save a discovered device and append its observation.
 
-    Every discovery is also recorded in the
-    device observation history.
+    Hostname source is supporting context only. It is not proof
+    of device identity or authorization.
     """
-
     connection = get_connection()
 
     try:
         cursor = connection.cursor()
-
         current_time = datetime.now(timezone.utc).isoformat(
             timespec="seconds"
         )
 
-
-        # Normalize MAC address
         mac_address = mac_address.upper().strip()
+        hostname = normalize_hostname(hostname)
 
+        allowed_sources = {
+            "neighbour", "arp", "ptr", "netbios", "mdns", "unknown"
+        }
+        hostname_source = str(hostname_source or "unknown").strip().lower()
+        if hostname_source not in allowed_sources:
+            hostname_source = "unknown"
+        if hostname is None:
+            hostname_source = "unknown"
 
-        # --------------------------------------------------------
-        # Check whether device already exists
-        # --------------------------------------------------------
+        source_priority = {
+            "unknown": 0,
+            "mdns": 1,
+            "netbios": 2,
+            "ptr": 3,
+            "arp": 4,
+            "neighbour": 5,
+        }
 
         cursor.execute(
-            "SELECT id FROM devices WHERE mac_address = ?",
-            (mac_address,)
+            "SELECT id, hostname, hostname_source "
+            "FROM devices WHERE mac_address = ?",
+            (mac_address,),
         )
+        existing = cursor.fetchone()
 
-        existing_device = cursor.fetchone()
+        if existing:
+            old_hostname = existing[1]
+            old_source = existing[2] or "unknown"
 
+            keep_new = (
+                hostname is not None
+                and (
+                    old_hostname is None
+                    or source_priority.get(hostname_source, 0)
+                    >= source_priority.get(old_source, 0)
+                )
+            )
 
-        if existing_device:
-
-            # Update existing device
-            cursor.execute("""
-                UPDATE devices
-                SET ip_address = ?,
-                    hostname = ?,
-                    last_seen = ?
-                WHERE mac_address = ?
-            """, (
-                ip_address,
-                hostname,
-                current_time,
-                mac_address
-            ))
+            if keep_new:
+                cursor.execute("""
+                    UPDATE devices
+                    SET ip_address = ?,
+                        hostname = ?,
+                        hostname_source = ?,
+                        last_seen = ?
+                    WHERE mac_address = ?
+                """, (
+                    ip_address, hostname, hostname_source,
+                    current_time, mac_address,
+                ))
+            else:
+                cursor.execute("""
+                    UPDATE devices
+                    SET ip_address = ?, last_seen = ?
+                    WHERE mac_address = ?
+                """, (ip_address, current_time, mac_address))
 
             action = "updated"
-
-
         else:
-
-            # Insert new device
             cursor.execute("""
                 INSERT INTO devices (
-                    ip_address,
-                    mac_address,
-                    hostname,
-                    status,
-                    first_seen,
-                    last_seen
+                    ip_address, mac_address, hostname,
+                    hostname_source, status, first_seen, last_seen
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             """, (
-                ip_address,
-                mac_address,
-                hostname,
-                "Unknown",
-                current_time,
-                current_time
+                ip_address, mac_address, hostname, hostname_source,
+                "Unknown", current_time, current_time,
             ))
-
             action = "added"
-
-
-        # --------------------------------------------------------
-        # Record device observation
-        # --------------------------------------------------------
 
         cursor.execute("""
             INSERT INTO device_observations (
-                ip_address,
-                mac_address,
-                hostname,
-                observed_at
+                ip_address, mac_address, hostname,
+                observed_at, scan_run_id, hostname_source
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
         """, (
-            ip_address,
-            mac_address,
-            hostname,
-            current_time
+            ip_address, mac_address, hostname,
+            current_time, scan_run_id, hostname_source,
         ))
 
         observation_id = cursor.lastrowid
@@ -506,26 +546,21 @@ def save_device(ip_address, mac_address, hostname=None):
                 "mac_address": mac_address,
                 "hostname": hostname,
                 "observed_at": current_time,
+                "scan_run_id": scan_run_id,
+                "hostname_source": hostname_source,
             },
             current_time,
         )
 
         connection.commit()
-
         return action
-
 
     except Exception:
         connection.rollback()
         raise
-
     finally:
         connection.close()
 
-
-# ============================================================
-# DEVICE MANAGEMENT HELPERS
-# ============================================================
 
 def _normalize_management_mac(mac_address):
     """Normalize and validate a MAC address."""
@@ -840,6 +875,7 @@ def authorize_device(
     from datetime import datetime, timezone
 
     mac_address = _normalize_management_mac(mac_address)
+    owner_type = normalize_device_owner_type(owner_type)
 
     device_name = device_name.strip()
     if not device_name:
@@ -926,6 +962,100 @@ def authorize_device(
             timestamp
         )
 
+
+        # Resolve only open unauthorized-device events for this MAC.
+        # Other event types and the original event classification are preserved.
+        cursor.execute("""
+            SELECT
+                id, status, classification,
+                investigation_notes, resolution_notes
+            FROM security_events
+            WHERE UPPER(REPLACE(mac_address, ':', '-')) = ?
+              AND event_type = 'Unauthorized Device'
+              AND status IN ('Open', 'Under Investigation')
+        """, (mac_address,))
+
+        related_events = cursor.fetchall()
+
+        from security.evidence_chain import append_chain_record
+
+        for event in related_events:
+            (
+                event_id,
+                old_status,
+                old_classification,
+                investigation_notes,
+                old_resolution_notes,
+            ) = event
+
+            resolution_note = (
+                f"Automatically resolved after device authorization. "
+                f"Device: {device_name}. "
+                f"Authorized by {administrator_username} "
+                f"(administrator ID {administrator_id}). "
+                f"Original detection record and classification preserved."
+            )
+            combined_notes = "\n".join(
+                item for item in (old_resolution_notes or "", resolution_note)
+                if item
+            )
+
+            cursor.execute("""
+                UPDATE security_events
+                SET status = 'Resolved',
+                    investigated_at = COALESCE(investigated_at, ?),
+                    resolved_at = ?,
+                    resolution_notes = ?
+                WHERE id = ?
+            """, (timestamp, timestamp, combined_notes, event_id))
+
+            cursor.execute("""
+                INSERT INTO security_event_investigation_history (
+                    event_id,
+                    administrator_id,
+                    administrator_username,
+                    old_status,
+                    new_status,
+                    old_classification,
+                    new_classification,
+                    investigation_notes,
+                    resolution_notes,
+                    timestamp
+                )
+                VALUES (?, ?, ?, ?, 'Resolved', ?, ?, ?, ?, ?)
+            """, (
+                event_id,
+                administrator_id,
+                administrator_username,
+                old_status,
+                old_classification,
+                old_classification,
+                investigation_notes,
+                resolution_note,
+                timestamp,
+            ))
+
+            history_id = cursor.lastrowid
+            append_chain_record(
+                cursor,
+                "SECURITY_EVENT_INVESTIGATION",
+                history_id,
+                {
+                    "event_id": event_id,
+                    "administrator_id": administrator_id,
+                    "administrator_username": administrator_username,
+                    "action": "AUTOMATIC_RESOLUTION_AFTER_AUTHORIZATION",
+                    "old_status": old_status,
+                    "new_status": "Resolved",
+                    "old_classification": old_classification,
+                    "new_classification": old_classification,
+                    "resolution_notes": resolution_note,
+                    "device_mac": mac_address,
+                    "device_name": device_name,
+                },
+                timestamp,
+            )
+
         connection.commit()
         return True
 
@@ -935,6 +1065,109 @@ def authorize_device(
 
     finally:
         connection.close()
+
+
+# ============================================================
+# CENTRALIZED APPLICATION DATABASE INITIALIZATION
+# ============================================================
+
+
+
+# ============================================================
+# DEVICE OBSERVATION SCAN-RUN LINK MIGRATION
+# ============================================================
+
+def migrate_device_observation_scan_link():
+    """
+    Add an optional scan-run reference to device observations.
+
+    Historical observations remain unchanged and retain NULL
+    scan_run_id values. Safe to execute repeatedly.
+    """
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA table_info(device_observations)")
+        columns = {row[1] for row in cursor.fetchall()}
+
+        if "scan_run_id" not in columns:
+            cursor.execute("""
+                ALTER TABLE device_observations
+                ADD COLUMN scan_run_id INTEGER
+            """)
+
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_device_observations_scan_run
+            ON device_observations(scan_run_id)
+        """)
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+
+# ============================================================
+# HOSTNAME SOURCE MIGRATION
+# ============================================================
+
+def migrate_hostname_sources():
+    """
+    Add hostname-source metadata without modifying historical
+    hostname values, observations, or evidence-chain records.
+    """
+    connection = get_connection()
+    try:
+        cursor = connection.cursor()
+
+        for table in ("devices", "device_observations"):
+            cursor.execute(f"PRAGMA table_info({table})")
+            columns = {row[1] for row in cursor.fetchall()}
+
+            if "hostname_source" not in columns:
+                cursor.execute(
+                    f"ALTER TABLE {table} "
+                    "ADD COLUMN hostname_source TEXT "
+                    "NOT NULL DEFAULT 'unknown'"
+                )
+
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+def initialize_application_database():
+    """
+    Initialize application tables and apply existing migrations.
+
+    Safe to execute on every application startup.
+    Existing records are preserved.
+    """
+
+    create_database()
+    create_authentication_tables()
+    migrate_security_events()
+    migrate_device_management()
+    migrate_device_identity()
+    migrate_device_enrollment_invitations()
+    migrate_device_enrollment_codes()
+    migrate_evidence_chain()
+    migrate_administrator_invitations()
+    migrate_administrator_roles()
+    migrate_scan_runs()
+    migrate_device_observation_scan_link()
+    migrate_hostname_sources()
+
+    print("Application database initialization completed.")
 
 
 # ============================================================
@@ -1056,41 +1289,6 @@ if __name__ == "__main__":
     print("=" * 60)
 
 
-def reset_evaluation_data():
-    """
-    Reset data used for controlled evaluation/testing.
-
-    Authorized devices are intentionally preserved.
-    Individual forensic records cannot be deleted through
-    the application.
-    """
-    connection = get_connection()
-    cursor = connection.cursor()
-
-    # Remove historical observation records
-    cursor.execute("DELETE FROM device_observations")
-
-    # Remove security events and investigation records
-    cursor.execute("DELETE FROM security_events")
-
-    # Remove discovered device records
-    cursor.execute("DELETE FROM devices")
-
-    # Reset AUTOINCREMENT counters for the cleared tables
-    cursor.execute("""
-        DELETE FROM sqlite_sequence
-        WHERE name IN (
-            'device_observations',
-            'security_events',
-            'devices'
-        )
-    """)
-
-    connection.commit()
-    connection.close()
-
-    return True
-
 
 def migrate_device_management():
     """
@@ -1173,6 +1371,23 @@ def migrate_device_management():
                 print(
                     f"Added authorized_devices column: {column}"
                 )
+
+        # ------------------------------------------------
+        # Ensure ownership field exists on older databases
+        # ------------------------------------------------
+
+        if "owner_type" not in authorization_columns:
+            cursor.execute("""
+                ALTER TABLE authorized_devices
+                ADD COLUMN owner_type TEXT
+            """)
+            print("Added authorized_devices column: owner_type")
+
+        cursor.execute("""
+            UPDATE authorized_devices
+            SET owner_type = 'School'
+            WHERE owner_type IS NULL OR TRIM(owner_type) = ''
+        """)
 
         # ------------------------------------------------
         # Device management audit table
@@ -1667,9 +1882,43 @@ def migrate_administrator_invitations():
 
 
 
+
 # ============================================================
-# NETWORK SCAN HISTORY
+# ADMINISTRATOR ROLE MIGRATION
 # ============================================================
+
+def migrate_administrator_roles():
+    """Safely preserve the existing OWNER/VIEWER database roles."""
+
+    connection = get_connection()
+
+    try:
+        cursor = connection.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        columns = {
+            row[1]
+            for row in cursor.execute(
+                "PRAGMA table_info(administrators)"
+            ).fetchall()
+        }
+
+        if "role" not in columns:
+            cursor.execute("""
+                ALTER TABLE administrators
+                ADD COLUMN role TEXT NOT NULL DEFAULT 'VIEWER'
+                CHECK (role IN ('OWNER', 'VIEWER'))
+            """)
+
+        connection.commit()
+        print("Administrator role migration completed successfully.")
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
 
 def migrate_scan_runs():
     """
@@ -1757,6 +2006,7 @@ def migrate_scan_runs():
 def start_scan_run(source, initiated_by=None):
     """
     Record the beginning of a manual or scheduled scan.
+    Prevent overlapping scans across all application processes.
     Returns the new scan-run ID.
     """
 
@@ -1779,6 +2029,20 @@ def start_scan_run(source, initiated_by=None):
 
     try:
         cursor = connection.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+
+        active_scan = cursor.execute("""
+            SELECT id, source
+            FROM scan_runs
+            WHERE status = 'running'
+            ORDER BY id DESC
+            LIMIT 1
+        """).fetchone()
+
+        if active_scan:
+            raise RuntimeError(
+                f"Scan {active_scan[0]} ({active_scan[1]}) is already running."
+            )
 
         cursor.execute("""
             INSERT INTO scan_runs (
@@ -1795,7 +2059,6 @@ def start_scan_run(source, initiated_by=None):
         ))
 
         connection.commit()
-
         return cursor.lastrowid
 
     except Exception:

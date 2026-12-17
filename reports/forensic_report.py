@@ -13,6 +13,7 @@ from reportlab.platypus import (
 )
 
 from pathlib import Path
+from xml.sax.saxutils import escape
 from datetime import datetime
 from security.time_utils import format_eat, utc_now
 
@@ -37,7 +38,9 @@ REPORT_DIRECTORY.mkdir(
 def generate_forensic_report(
     event,
     device,
-    observations
+    observations,
+    integrity=None,
+    metadata_correlation=None
 ):
     """
     Generate a PDF forensic report for one security event.
@@ -504,7 +507,8 @@ def generate_forensic_report(
                 "IP Address",
                 "MAC Address",
                 "Hostname",
-                "Observed At (EAT)"
+                "Observed At (EAT)",
+                "Hostname Source"
             ]
         ]
 
@@ -516,7 +520,8 @@ def generate_forensic_report(
                 str(observation[1]),
                 str(observation[2]),
                 str(observation[3] or "N/A"),
-                format_eat(observation[4])
+                format_eat(observation[4]),
+                str(observation[5] or "unknown")
             ])
 
 
@@ -524,10 +529,11 @@ def generate_forensic_report(
             observation_data,
             colWidths=[
                 12 * mm,
-                30 * mm,
-                38 * mm,
+                25 * mm,
+                32 * mm,
+                28 * mm,
                 35 * mm,
-                42 * mm
+                25 * mm
             ],
             repeatRows=1
         )
@@ -590,12 +596,127 @@ def generate_forensic_report(
 
 
     # ========================================================
+    # READ-ONLY METADATA CORRELATION
+    # ========================================================
+
+    story.append(
+        Paragraph(
+            "5. Read-only Metadata Correlation",
+            heading_style
+        )
+    )
+
+    metadata_correlation = metadata_correlation or {}
+    findings = metadata_correlation.get("findings", [])
+
+    scope_note = metadata_correlation.get(
+        "scope_note",
+        "Metadata differences are contextual observations, not proof "
+        "of device identity or spoofing."
+    )
+
+    story.append(
+        Paragraph(escape(str(scope_note)), normal_style)
+    )
+
+    story.append(Spacer(1, 6))
+
+    story.append(
+        Paragraph(
+            f"Finding count: {len(findings)}",
+            normal_style
+        )
+    )
+
+    if findings:
+        for finding in findings:
+            story.append(Spacer(1, 8))
+            story.append(
+                Paragraph(
+                    escape(str(finding.get("title") or "Metadata finding")),
+                    normal_style
+                )
+            )
+            story.append(
+                Paragraph(
+                    escape(str(finding.get("explanation") or "")),
+                    small_style
+                )
+            )
+
+            record_data = [[
+                "Metadata Source",
+                "Timestamp (EAT)",
+                "IP Address",
+                "MAC Address",
+                "Hostname",
+                "Hostname Source",
+            ]]
+
+            for record in finding.get("records", []):
+                timestamp = record.get("timestamp")
+                try:
+                    timestamp = format_eat(timestamp) if timestamp else "N/A"
+                except (TypeError, ValueError):
+                    timestamp = str(timestamp or "N/A")
+
+                record_data.append([
+                    Paragraph(
+                        escape(str(record.get("metadata_source") or "N/A")),
+                        small_style
+                    ),
+                    Paragraph(escape(str(timestamp)), small_style),
+                    Paragraph(escape(str(record.get("ip") or "N/A")), small_style),
+                    Paragraph(escape(str(record.get("mac") or "N/A")), small_style),
+                    Paragraph(escape(str(record.get("hostname") or "N/A")), small_style),
+                    Paragraph(
+                        escape(str(record.get("hostname_source") or "unknown")),
+                        small_style
+                    ),
+                ])
+
+            record_table = Table(
+                record_data,
+                colWidths=[
+                    32 * mm, 28 * mm, 25 * mm,
+                    29 * mm, 25 * mm, 25 * mm
+                ],
+                repeatRows=1
+            )
+            record_table.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+                ("FONTSIZE", (0, 0), (-1, -1), 6),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]))
+            story.append(record_table)
+    else:
+        story.append(
+            Paragraph(
+                "No metadata correlation findings were identified "
+                "within the available comparison records.",
+                normal_style
+            )
+        )
+
+    story.append(Spacer(1, 6))
+    story.append(
+        Paragraph(
+            "<b>Interpretation:</b> These findings are contextual "
+            "review indicators only. They do not prove spoofing or "
+            "device identity and do not change event severity, "
+            "authorization, detection decisions, or original evidence.",
+            small_style
+        )
+    )
+
+    # ========================================================
     # RESOLUTION
     # ========================================================
 
     story.append(
         Paragraph(
-            "5. Resolution",
+            "6. Resolution",
             heading_style
         )
     )
@@ -678,29 +799,77 @@ def generate_forensic_report(
 
     story.append(
         Paragraph(
-            "6. Forensic Record Integrity",
+            "7. Forensic Record Integrity",
             heading_style
         )
     )
 
 
-    integrity_text = """
-    This report is generated from records maintained by the
-    Wi-Fi Security Monitoring and Forensic Analysis System.
-    The original detection information, including the event
-    type, network identifiers, detection timestamp, severity
-    and original description, is preserved. Investigation,
-    classification and resolution information represents
-    subsequent analyst activity and is recorded separately.
-    """
+    integrity = integrity or {}
 
+    chain_result = integrity.get("chain", {})
+    database_result = integrity.get("database", {})
+
+    chain_status = (
+        "VALID" if chain_result.get("valid") else "FAILED OR NOT VERIFIED"
+    )
+    database_status = (
+        "VALID" if database_result.get("valid") else "MISMATCH FOUND"
+    )
+
+    integrity_rows = [
+        ["Verification", "Result"],
+        ["SHA-256 evidence chain", chain_status],
+        ["Chain records checked", str(chain_result.get("checked", "N/A"))],
+        ["Database observation comparison", database_status],
+        ["Observation records checked", str(database_result.get("checked", "N/A"))],
+        ["Comparison scope", str(database_result.get("scope", "Not available"))],
+        ["Latest chain record hash", str(integrity.get("latest_hash") or "N/A")],
+    ]
+
+    integrity_table = Table(
+        integrity_rows,
+        colWidths=[65 * mm, 100 * mm],
+        repeatRows=1
+    )
+
+    integrity_table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ])
+    )
+
+    story.append(integrity_table)
+    story.append(Spacer(1, 8))
 
     story.append(
         Paragraph(
-            integrity_text,
+            "The SHA-256 chain check verifies stored record hashes and "
+            "previous-hash links. The database comparison checks "
+            "DEVICE_OBSERVATION evidence payloads against their corresponding "
+            "device_observations rows only. These checks do not independently "
+            "verify every application database table. An external anchor "
+            "manifest is a separately retained reference snapshot.",
             normal_style
         )
     )
+
+    if chain_result.get("error"):
+        story.append(Paragraph(
+            "Chain verification detail: " + str(chain_result["error"]),
+            small_style
+        ))
+
+    mismatch_count = len(database_result.get("mismatches", []))
+    if mismatch_count:
+        story.append(Paragraph(
+            "Database comparison mismatches: " + str(mismatch_count),
+            small_style
+        ))
 
 
     # ========================================================

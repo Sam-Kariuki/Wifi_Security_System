@@ -1,4 +1,7 @@
-from database.database import get_connection
+from database.database import (
+    get_connection,
+    normalize_device_owner_type,
+)
 
 
 def add_authorized_device(mac_address, device_name, owner_type="School"):
@@ -9,10 +12,12 @@ def add_authorized_device(mac_address, device_name, owner_type="School"):
     is created.
     """
 
+    owner_type = normalize_device_owner_type(owner_type)
+
     connection = get_connection()
     cursor = connection.cursor()
 
-    mac_address = mac_address.upper()
+    mac_address = mac_address.upper().strip()
 
     cursor.execute("""
         SELECT id
